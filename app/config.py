@@ -11,6 +11,8 @@ class Settings(BaseSettings):
     auth_secret: str = Field(default="", validation_alias="AUTH_SECRET")
     ice_servers_json: str = Field(default="", validation_alias="ICE_SERVERS_JSON")
     metered_turn_url: str = Field(default="", validation_alias="METERED_TURN_URL")
+    turn_username: str = Field(default="", validation_alias="TURN_USERNAME")
+    turn_password: str = Field(default="", validation_alias="TURN_PASSWORD")
     db_user: str | None = None
     db_password: str | None = None
     db_host: str | None = None

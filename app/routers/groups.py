@@ -79,6 +79,16 @@ def get_ice_servers() -> list[dict]:
                     return data
         except Exception:
             pass
+    if settings.turn_username.strip() and settings.turn_password.strip():
+        u = settings.turn_username.strip()
+        p = settings.turn_password.strip()
+        return [
+            {"urls": "stun:stun.relay.metered.ca:80"},
+            {"urls": "turn:global.relay.metered.ca:80", "username": u, "credential": p},
+            {"urls": "turn:global.relay.metered.ca:80?transport=tcp", "username": u, "credential": p},
+            {"urls": "turn:global.relay.metered.ca:443", "username": u, "credential": p},
+            {"urls": "turns:global.relay.metered.ca:443?transport=tcp", "username": u, "credential": p},
+        ]
     raw = settings.ice_servers_json.strip()
     if raw:
         try:
