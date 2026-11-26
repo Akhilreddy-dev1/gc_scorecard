@@ -1,25 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { apiBaseUrl } from "../config/api";
 import type { CallParticipant, CallSignalEvent } from "../hooks/useChatWebSocket";
 
-const ICE_SERVERS: RTCIceServer[] = [
+const DEFAULT_ICE_SERVERS: RTCIceServer[] = [
   { urls: "stun:stun.l.google.com:19302" },
   { urls: "stun:stun1.l.google.com:19302" },
-  { urls: "stun:stun2.l.google.com:19302" },
-  {
-    urls: "turn:openrelay.metered.ca:80",
-    username: "openrelayproject",
-    credential: "openrelayproject",
-  },
-  {
-    urls: "turn:openrelay.metered.ca:443",
-    username: "openrelayproject",
-    credential: "openrelayproject",
-  },
-  {
-    urls: "turn:openrelay.metered.ca:443?transport=tcp",
-    username: "openrelayproject",
-    credential: "openrelayproject",
-  },
+  { urls: "stun:stun.cloudflare.com:3478" },
 ];
 
 type RemotePeer = {
@@ -105,7 +91,7 @@ function MediaTile({
         ref={videoRef}
         autoPlay
         playsInline
-        muted={muted || !hasVideo}
+        muted
         className={`call-video${isLocal ? " mirrored" : ""}${hasVideo ? "" : " hidden-video"}`}
       />
       {!muted && <audio ref={audioRef} autoPlay playsInline />}
@@ -115,7 +101,7 @@ function MediaTile({
         </div>
       )}
       <span className="call-name">
-        {name}{isLocal ? " (You)" : ""}{status && status !== "connected" ? ` · ${status}` : ""}
+        {name}{isLocal ? " (You)" : ""}{status && status !== "connected" && status !== "completed" ? ` · ${status}` : ""}
       </span>
     </div>
   );
@@ -136,6 +122,16 @@ export function CallOverlay({
   const peersRef = useRef<Map<string, RTCPeerConnection>>(new Map());
   const remoteStreamsRef = useRef<Map<string, MediaStream>>(new Map());
   const pendingIceRef = useRef<Map<string, RTCIceCandidateInit[]>>(new Map());
+  const iceServersRef = useRef<RTCIceServer[]>(DEFAULT_ICE_SERVERS);
+
+  useEffect(() => {
+    fetch(`${apiBaseUrl}/api/rtc/ice-servers`)
+      .then((r) => (r.ok ? (r.json() as Promise<RTCIceServer[]>) : DEFAULT_ICE_SERVERS))
+      .then((servers) => {
+        if (Array.isArray(servers) && servers.length > 0) iceServersRef.current = servers;
+      })
+      .catch(() => {});
+  }, []);
 
   const onLeaveRef = useRef(onLeave);
   const sendSignalRef = useRef(sendSignal);
@@ -183,7 +179,7 @@ export function CallOverlay({
     const existing = peersRef.current.get(remoteUserId);
     if (existing) return existing;
 
-    const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
+    const pc = new RTCPeerConnection({ iceServers: iceServersRef.current });
     peersRef.current.set(remoteUserId, pc);
 
     let remoteStream = remoteStreamsRef.current.get(remoteUserId);
@@ -236,8 +232,10 @@ export function CallOverlay({
       });
     };
 
-    pc.onconnectionstatechange = () => {
-      const state = pc.connectionState;
+    const syncState = () => {
+      const state = pc.iceConnectionState === "connected" || pc.iceConnectionState === "completed"
+        ? "connected"
+        : pc.connectionState;
       if (state === "failed" || state === "closed") {
         peersRef.current.delete(remoteUserId);
         remoteStreamsRef.current.delete(remoteUserId);
@@ -249,6 +247,8 @@ export function CallOverlay({
         );
       }
     };
+    pc.onconnectionstatechange = syncState;
+    pc.oniceconnectionstatechange = syncState;
 
     return pc;
   }, []);

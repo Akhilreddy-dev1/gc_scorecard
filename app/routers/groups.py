@@ -1,6 +1,7 @@
 import base64
 import hashlib
 import hmac
+import json
 import secrets
 from datetime import datetime, timezone
 from uuid import UUID, uuid5, NAMESPACE_URL
@@ -59,6 +60,24 @@ def require_group_session(group_id: UUID, authorization: str | None) -> dict:
     if not auth or auth.get("member_id") not in ROSTER or group_id != PRIVATE_GROUP_ID:
         raise HTTPException(status_code=401, detail="Sign in to access this chat")
     return auth
+
+
+@router.get("/rtc/ice-servers")
+def get_ice_servers() -> list[dict]:
+    defaults: list[dict] = [
+        {"urls": "stun:stun.l.google.com:19302"},
+        {"urls": "stun:stun1.l.google.com:19302"},
+        {"urls": "stun:stun.cloudflare.com:3478"},
+    ]
+    raw = get_settings().ice_servers_json.strip()
+    if raw:
+        try:
+            custom = json.loads(raw)
+            if isinstance(custom, list):
+                return custom
+        except json.JSONDecodeError:
+            pass
+    return defaults
 
 
 @router.get("/groups/{group_id}/messages")

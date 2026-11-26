@@ -9,6 +9,7 @@ class Settings(BaseSettings):
     database_url_override: str | None = Field(default=None, validation_alias="DATABASE_URL")
     redis_url: str | None = Field(default=None, validation_alias="REDIS_URL")
     auth_secret: str = Field(default="", validation_alias="AUTH_SECRET")
+    ice_servers_json: str = Field(default="", validation_alias="ICE_SERVERS_JSON")
     db_user: str | None = None
     db_password: str | None = None
     db_host: str | None = None
