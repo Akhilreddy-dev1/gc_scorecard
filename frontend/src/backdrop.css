@@ -353,4 +353,13 @@ input { font-size: 16px; }
   cursor: pointer;
 }
 .call-ctrl-btn.off { background: rgba(245, 158, 11, 0.25); border-color: #F59E0B; }
-.call-ctrl-btn.hangup { background: #ef4444; border-color: #ef4444; color: #fff; transform: rotate(135deg); }
+.call-ctrl-btn.hangup { background: #ef4444; border-color: rgba(255, 255, 255, 0.28); color: #ffffff; box-shadow: 0 4px 14px rgba(239, 68, 68, 0.45); }
+.call-ctrl-btn.hangup:hover { background: #dc2626; }
+
+/* Avatar framing fixes: lock img to exact circle box so tall portraits crop accurately */
+.avatar-frame { position: relative; }
+.member-avatar, .avatar-monogram { position: absolute; inset: 0; width: 100%; height: 100%; border-radius: 0; object-fit: cover; }
+.crop-avinash { object-position: 48% 33%; transform: scale(2.15); transform-origin: center center; }
+.crop-vaagdevi { object-position: 52% 22%; transform: scale(1.38); transform-origin: center center; }
+.crop-dheeraj { object-position: 53% 27%; transform: scale(1.85); transform-origin: center center; }
+.crop-hasini { object-position: 50% 24%; transform: scale(1.32); transform-origin: center center; }
