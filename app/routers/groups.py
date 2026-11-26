@@ -3,6 +3,7 @@ import hashlib
 import hmac
 import json
 import secrets
+import urllib.request
 from datetime import datetime, timezone
 from uuid import UUID, uuid5, NAMESPACE_URL
 from itsdangerous import URLSafeTimedSerializer, BadSignature
@@ -69,11 +70,20 @@ def get_ice_servers() -> list[dict]:
         {"urls": "stun:stun1.l.google.com:19302"},
         {"urls": "stun:stun.cloudflare.com:3478"},
     ]
-    raw = get_settings().ice_servers_json.strip()
+    settings = get_settings()
+    if settings.metered_turn_url.strip():
+        try:
+            with urllib.request.urlopen(settings.metered_turn_url.strip(), timeout=5) as response:
+                data = json.loads(response.read().decode("utf-8"))
+                if isinstance(data, list) and data:
+                    return data
+        except Exception:
+            pass
+    raw = settings.ice_servers_json.strip()
     if raw:
         try:
             custom = json.loads(raw)
-            if isinstance(custom, list):
+            if isinstance(custom, list) and custom:
                 return custom
         except json.JSONDecodeError:
             pass
