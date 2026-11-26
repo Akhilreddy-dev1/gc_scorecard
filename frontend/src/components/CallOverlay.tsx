@@ -1,0 +1,352 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import type { CallParticipant, CallSignalEvent } from "../hooks/useChatWebSocket";
+
+const ICE_SERVERS: RTCIceServer[] = [
+  { urls: "stun:stun.l.google.com:19302" },
+  { urls: "stun:stun1.l.google.com:19302" },
+];
+
+type RemotePeer = {
+  userId: string;
+  username: string;
+  avatar: string;
+  stream: MediaStream;
+};
+
+type CallOverlayProps = {
+  currentUserId: string;
+  currentUsername: string;
+  currentAvatar: string;
+  participants: CallParticipant[];
+  activeMode: "audio" | "video" | null;
+  onStartOrJoin: (mode: "audio" | "video") => void;
+  onLeave: () => void;
+  sendSignal: (payload: Record<string, unknown>) => boolean;
+  setCallSignalListener: (listener: ((event: CallSignalEvent) => void) | null) => void;
+};
+
+function MediaTile({
+  stream,
+  name,
+  avatar,
+  muted = false,
+  isLocal = false,
+}: {
+  stream: MediaStream | null;
+  name: string;
+  avatar: string;
+  muted?: boolean;
+  isLocal?: boolean;
+}) {
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const [hasVideo, setHasVideo] = useState(false);
+
+  useEffect(() => {
+    const el = videoRef.current;
+    if (!el || !stream) return;
+    el.srcObject = stream;
+    const checkTracks = () => {
+      const videoTrack = stream.getVideoTracks()[0];
+      setHasVideo(Boolean(videoTrack && videoTrack.enabled && videoTrack.readyState === "live"));
+    };
+    checkTracks();
+    stream.addEventListener("addtrack", checkTracks);
+    stream.addEventListener("removetrack", checkTracks);
+    const interval = window.setInterval(checkTracks, 600);
+    return () => {
+      stream.removeEventListener("addtrack", checkTracks);
+      stream.removeEventListener("removetrack", checkTracks);
+      window.clearInterval(interval);
+    };
+  }, [stream]);
+
+  return (
+    <div className={`call-tile${hasVideo ? " has-video" : ""}`}>
+      <video
+        ref={videoRef}
+        autoPlay
+        playsInline
+        muted={muted}
+        className={`call-video${isLocal ? " mirrored" : ""}${hasVideo ? "" : " hidden-video"}`}
+      />
+      {!hasVideo && (
+        <div className="call-avatar-wrap">
+          <img className="call-avatar" src={avatar} alt={name} />
+        </div>
+      )}
+      <span className="call-name">{name}{isLocal ? " (You)" : ""}</span>
+    </div>
+  );
+}
+
+export function CallOverlay({
+  currentUserId,
+  currentUsername,
+  currentAvatar,
+  participants,
+  activeMode,
+  onStartOrJoin,
+  onLeave,
+  sendSignal,
+  setCallSignalListener,
+}: CallOverlayProps) {
+  const localStreamRef = useRef<MediaStream | null>(null);
+  const peersRef = useRef<Map<string, RTCPeerConnection>>(new Map());
+  const [localStream, setLocalStream] = useState<MediaStream | null>(null);
+  const [remotes, setRemotes] = useState<RemotePeer[]>([]);
+  const [micMuted, setMicMuted] = useState(false);
+  const [camOff, setCamOff] = useState(false);
+  const [callError, setCallError] = useState("");
+
+  const cleanupCall = useCallback(() => {
+    peersRef.current.forEach((pc) => pc.close());
+    peersRef.current.clear();
+    localStreamRef.current?.getTracks().forEach((track) => track.stop());
+    localStreamRef.current = null;
+    setLocalStream(null);
+    setRemotes([]);
+    setMicMuted(false);
+    setCamOff(false);
+  }, []);
+
+  const createPeerConnection = useCallback((remoteUserId: string, remoteName: string, remoteAvatar: string) => {
+    const existing = peersRef.current.get(remoteUserId);
+    if (existing) return existing;
+
+    const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
+    peersRef.current.set(remoteUserId, pc);
+
+    localStreamRef.current?.getTracks().forEach((track) => {
+      if (localStreamRef.current) pc.addTrack(track, localStreamRef.current);
+    });
+
+    pc.onicecandidate = (event) => {
+      if (event.candidate) {
+        sendSignal({
+          type: "call_ice",
+          to_user_id: remoteUserId,
+          signal: event.candidate.toJSON(),
+        });
+      }
+    };
+
+    pc.ontrack = (event) => {
+      const [remoteStream] = event.streams;
+      if (!remoteStream) return;
+      setRemotes((current) => {
+        const next = current.filter((p) => p.userId !== remoteUserId);
+        return [...next, { userId: remoteUserId, username: remoteName, avatar: remoteAvatar, stream: remoteStream }];
+      });
+    };
+
+    pc.onconnectionstatechange = () => {
+      if (pc.connectionState === "failed" || pc.connectionState === "closed") {
+        peersRef.current.delete(remoteUserId);
+        setRemotes((current) => current.filter((p) => p.userId !== remoteUserId));
+      }
+    };
+
+    return pc;
+  }, [sendSignal]);
+
+  useEffect(() => {
+    if (!activeMode) {
+      cleanupCall();
+      setCallSignalListener(null);
+      return;
+    }
+
+    let cancelled = false;
+    setCallError("");
+
+    navigator.mediaDevices
+      .getUserMedia({ audio: true, video: activeMode === "video" })
+      .then((stream) => {
+        if (cancelled) {
+          stream.getTracks().forEach((t) => t.stop());
+          return;
+        }
+        localStreamRef.current = stream;
+        setLocalStream(stream);
+        setCamOff(activeMode !== "video");
+        sendSignal({ type: "call_join", content: activeMode });
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setCallError("Microphone or camera permission was denied.");
+          onLeave();
+        }
+      });
+
+    return () => {
+      cancelled = true;
+      sendSignal({ type: "call_leave" });
+      cleanupCall();
+    };
+  }, [activeMode, cleanupCall, onLeave, sendSignal, setCallSignalListener]);
+
+  useEffect(() => {
+    if (!activeMode) return;
+
+    setCallSignalListener(async (event) => {
+      if (event.type === "call_state") {
+        const list = event.participants ?? [];
+        const activeIds = new Set(list.map((p) => p.user_id));
+
+        // Remove peers who left
+        for (const [peerId, pc] of peersRef.current.entries()) {
+          if (!activeIds.has(peerId)) {
+            pc.close();
+            peersRef.current.delete(peerId);
+            setRemotes((cur) => cur.filter((r) => r.userId !== peerId));
+          }
+        }
+
+        // Initiate WebRTC offer to any other participant where our userId is smaller (avoids glare)
+        if (!localStreamRef.current) return;
+        for (const participant of list) {
+          if (participant.user_id === currentUserId) continue;
+          if (!peersRef.current.has(participant.user_id) && currentUserId < participant.user_id) {
+            const pc = createPeerConnection(participant.user_id, participant.username, participant.avatar);
+            try {
+              const offer = await pc.createOffer();
+              await pc.setLocalDescription(offer);
+              sendSignal({
+                type: "call_offer",
+                to_user_id: participant.user_id,
+                signal: offer,
+              });
+            } catch {
+              setCallError("Could not negotiate call connection.");
+            }
+          }
+        }
+        return;
+      }
+
+      if (event.to_user_id !== currentUserId || !event.from_user_id || !event.signal) return;
+      const peerInfo = participants.find((p) => p.user_id === event.from_user_id);
+      const pc = createPeerConnection(
+        event.from_user_id,
+        peerInfo?.username ?? event.from_username ?? "Member",
+        peerInfo?.avatar ?? currentAvatar,
+      );
+
+      try {
+        if (event.type === "call_offer") {
+          await pc.setRemoteDescription(new RTCSessionDescription(event.signal as RTCSessionDescriptionInit));
+          const answer = await pc.createAnswer();
+          await pc.setLocalDescription(answer);
+          sendSignal({
+            type: "call_answer",
+            to_user_id: event.from_user_id,
+            signal: answer,
+          });
+        } else if (event.type === "call_answer") {
+          await pc.setRemoteDescription(new RTCSessionDescription(event.signal as RTCSessionDescriptionInit));
+        } else if (event.type === "call_ice") {
+          await pc.addIceCandidate(new RTCIceCandidate(event.signal as RTCIceCandidateInit));
+        }
+      } catch {
+        // Ignore transient ICE race errors during renegotiation
+      }
+    });
+
+    return () => setCallSignalListener(null);
+  }, [activeMode, createPeerConnection, currentAvatar, currentUserId, participants, sendSignal, setCallSignalListener]);
+
+  const toggleMic = () => {
+    const audioTrack = localStreamRef.current?.getAudioTracks()[0];
+    if (!audioTrack) return;
+    audioTrack.enabled = !audioTrack.enabled;
+    setMicMuted(!audioTrack.enabled);
+  };
+
+  const toggleCamera = () => {
+    const videoTrack = localStreamRef.current?.getVideoTracks()[0];
+    if (!videoTrack) return;
+    videoTrack.enabled = !videoTrack.enabled;
+    setCamOff(!videoTrack.enabled);
+  };
+
+  const otherCallers = participants.filter((p) => p.user_id !== currentUserId);
+
+  if (!activeMode) {
+    if (otherCallers.length === 0 && !callError) return null;
+    const callType = otherCallers.some((p) => p.mode === "video") ? "video" : "audio";
+    return (
+      <div className="call-banner" role="status">
+        {callError ? (
+          <span className="error-message">{callError}</span>
+        ) : (
+          <>
+            <span>
+              {callType === "video" ? "📹" : "📞"}{" "}
+              <strong>{otherCallers.map((p) => p.username).join(", ")}</strong>{" "}
+              {otherCallers.length === 1 ? "is" : "are"} in a live {callType} call
+            </span>
+            <button type="button" className="call-join-btn" onClick={() => onStartOrJoin(callType)}>
+              Join
+            </button>
+          </>
+        )}
+      </div>
+    );
+  }
+
+  return (
+    <section className="call-panel" aria-label="Live group call">
+      <div className="call-grid">
+        <MediaTile
+          stream={localStream}
+          name={currentUsername}
+          avatar={currentAvatar}
+          muted
+          isLocal
+        />
+        {remotes.map((peer) => (
+          <MediaTile
+            key={peer.userId}
+            stream={peer.stream}
+            name={peer.username}
+            avatar={peer.avatar}
+          />
+        ))}
+      </div>
+      {remotes.length === 0 && (
+        <p className="call-waiting">Waiting for friends to join the call…</p>
+      )}
+      <div className="call-controls">
+        <button
+          type="button"
+          className={`call-ctrl-btn${micMuted ? " off" : ""}`}
+          onClick={toggleMic}
+          aria-label={micMuted ? "Unmute microphone" : "Mute microphone"}
+          title={micMuted ? "Unmute" : "Mute"}
+        >
+          {micMuted ? "🔇" : "🎙️"}
+        </button>
+        {activeMode === "video" && (
+          <button
+            type="button"
+            className={`call-ctrl-btn${camOff ? " off" : ""}`}
+            onClick={toggleCamera}
+            aria-label={camOff ? "Turn camera on" : "Turn camera off"}
+            title={camOff ? "Camera on" : "Camera off"}
+          >
+            {camOff ? "🚫" : "📹"}
+          </button>
+        )}
+        <button
+          type="button"
+          className="call-ctrl-btn hangup"
+          onClick={onLeave}
+          aria-label="Leave call"
+          title="Leave call"
+        >
+          📞
+        </button>
+      </div>
+    </section>
+  );
+}

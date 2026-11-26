@@ -14,7 +14,10 @@ class ChatEvent(BaseModel):
     user_id: UUID
     content: str | None = None
     message_id: str | None = None
+    reply_to_id: str | None = None
     media_url: str | None = None
+    to_user_id: str | None = None
+    signal: dict | None = None
 
 
 RULE_ACTIONS = {

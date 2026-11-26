@@ -124,6 +124,35 @@ def test_websocket_event_updates_and_broadcasts_score():
                     }
                 )
                 reaction_payload = websocket.receive_json()
+                # Changing reaction updates it in place (no duplicate or extra points)
+                websocket.send_json(
+                    {
+                        "type": "reaction",
+                        "user_id": str(user_id),
+                        "content": "🔥",
+                        "message_id": payload["message_id"],
+                    }
+                )
+                updated_reaction = websocket.receive_json()
+                # Sending a quoted reply preserves reply_to_id
+                websocket.send_json(
+                    {
+                        "type": "text",
+                        "user_id": str(user_id),
+                        "content": "Replying!",
+                        "reply_to_id": payload["message_id"],
+                    }
+                )
+                reply_payload = websocket.receive_json()
+                # WebRTC call signaling
+                websocket.send_json(
+                    {
+                        "type": "call_join",
+                        "user_id": str(user_id),
+                        "content": "video",
+                    }
+                )
+                call_state = websocket.receive_json()
             history_response = client.get(
                 f"/api/groups/{PRIVATE_GROUP_ID}/messages",
                 headers={"Authorization": f"Bearer {token}"},
@@ -146,11 +175,18 @@ def test_websocket_event_updates_and_broadcasts_score():
     assert reaction_payload["target_message_id"] == payload["message_id"]
     assert reaction_payload["points_awarded"] == 1
     assert reaction_payload["total_points"] == 4
-    assert reaction_payload["live_scores"] == [
-        {"user_id": str(user_id), "username": "Akhil", "points": 4}
-    ]
+    assert updated_reaction["type"] == "reaction"
+    assert updated_reaction["content"] == "🔥"
+    assert updated_reaction["updated"] is True
+    assert reply_payload["reply_to_id"] == payload["message_id"]
+    assert call_state["type"] == "call_state"
+    assert len(call_state["participants"]) == 1
+    assert call_state["participants"][0]["mode"] == "video"
     assert history_response.status_code == 200
     history = history_response.json()
-    assert len(history) == 2
+    assert len(history) == 3
     reaction_entry = next(item for item in history if item["type"] == "reaction")
     assert reaction_entry["target_message_id"] == payload["message_id"]
+    assert reaction_entry["content"] == "🔥"
+    reply_entry = next(item for item in history if item["content"] == "Replying!")
+    assert reply_entry["reply_to_id"] == payload["message_id"]

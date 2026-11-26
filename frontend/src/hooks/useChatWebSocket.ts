@@ -2,18 +2,51 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { apiBaseUrl, backendIsConfigured, websocketBaseUrl } from "../config/api";
 
 export type ChatEventType = "text" | "reaction" | "media" | "typing_start" | "typing_stop";
-export type ChatEvent = { type: ChatEventType; user_id: string; content?: string; message_id?: string; media_url?: string };
+export type ChatEvent = {
+  type: ChatEventType;
+  user_id: string;
+  content?: string;
+  message_id?: string;
+  reply_to_id?: string;
+  media_url?: string;
+};
 export type LiveScore = { user_id: string; username: string; points: number };
-export type ChatBroadcast = ChatEvent & { username?: string; sent_at?: string; target_message_id?: string | null; points_awarded?: number; total_points?: number; live_scores?: LiveScore[] };
+export type ChatBroadcast = ChatEvent & {
+  username?: string;
+  sent_at?: string;
+  target_message_id?: string | null;
+  reply_to_id?: string | null;
+  points_awarded?: number;
+  total_points?: number;
+  live_scores?: LiveScore[];
+};
+export type CallParticipant = {
+  user_id: string;
+  username: string;
+  avatar: string;
+  mode: "audio" | "video";
+};
+export type CallSignalEvent = {
+  type: "call_state" | "call_offer" | "call_answer" | "call_ice";
+  participants?: CallParticipant[];
+  joined_user_id?: string;
+  left_user_id?: string;
+  from_user_id?: string;
+  from_username?: string;
+  to_user_id?: string;
+  signal?: RTCSessionDescriptionInit | RTCIceCandidateInit;
+};
 type ConnectionState = "connecting" | "open" | "closed" | "error";
 
 export function useChatWebSocket(groupId: string, userId: string, token = "") {
   const socketRef = useRef<WebSocket | null>(null);
+  const signalListenerRef = useRef<((event: CallSignalEvent) => void) | null>(null);
   const [messages, setMessages] = useState<ChatBroadcast[]>([]);
   const [scores, setScores] = useState<LiveScore[]>([]);
   const [serverError, setServerError] = useState("");
   const [connectionState, setConnectionState] = useState<ConnectionState>("closed");
   const [typingNames, setTypingNames] = useState<string[]>([]);
+  const [callParticipants, setCallParticipants] = useState<CallParticipant[]>([]);
 
   useEffect(() => {
     if (!groupId || !userId) return;
@@ -51,19 +84,43 @@ export function useChatWebSocket(groupId: string, userId: string, token = "") {
       };
       socket.onmessage = (message) => {
         try {
-          const event = JSON.parse(message.data) as Omit<ChatBroadcast, "type"> & {
-            type: ChatEventType | "history_cleared";
+          const event = JSON.parse(message.data) as Omit<ChatBroadcast, "type"> & Omit<CallSignalEvent, "type"> & {
+            type: ChatEventType | "history_cleared" | "reaction_removed" | CallSignalEvent["type"];
             error?: string;
           };
           if (event.error) { setServerError(event.error); return; }
           setServerError("");
           if (event.type === "history_cleared") { setMessages([]); return; }
+          if (event.type === "call_state") {
+            setCallParticipants(event.participants ?? []);
+            signalListenerRef.current?.(event as CallSignalEvent);
+            return;
+          }
+          if (event.type === "call_offer" || event.type === "call_answer" || event.type === "call_ice") {
+            signalListenerRef.current?.(event as CallSignalEvent);
+            return;
+          }
           if (event.type === "typing_start" || event.type === "typing_stop") {
             setTypingNames((current) => event.type === "typing_start" ? [...new Set([...current, event.username ?? "A member"])] : current.filter((n) => n !== event.username));
             return;
           }
+          if (event.type === "reaction_removed") {
+            setMessages((current) => current.filter(
+              (item) => !(item.type === "reaction" && item.user_id === event.user_id && item.target_message_id === event.target_message_id),
+            ));
+            return;
+          }
           const broadcast = event as ChatBroadcast;
-          setMessages((current) => [...current, broadcast]);
+          if (broadcast.type === "reaction" && broadcast.target_message_id) {
+            setMessages((current) => {
+              const filtered = current.filter(
+                (item) => !(item.type === "reaction" && item.user_id === broadcast.user_id && item.target_message_id === broadcast.target_message_id),
+              );
+              return [...filtered, broadcast];
+            });
+          } else {
+            setMessages((current) => [...current, broadcast]);
+          }
           if (broadcast.live_scores) setScores(broadcast.live_scores);
         } catch {
           setServerError("The server sent an unreadable live chat update.");
@@ -107,6 +164,16 @@ export function useChatWebSocket(groupId: string, userId: string, token = "") {
     if (socketRef.current?.readyState === WebSocket.OPEN) socketRef.current.send(JSON.stringify({ type: typing ? "typing_start" : "typing_stop", user_id: userId }));
   }, [userId]);
 
+  const sendSignal = useCallback((payload: Record<string, unknown>) => {
+    if (socketRef.current?.readyState !== WebSocket.OPEN) return false;
+    socketRef.current.send(JSON.stringify({ ...payload, user_id: userId }));
+    return true;
+  }, [userId]);
+
+  const setCallSignalListener = useCallback((listener: ((event: CallSignalEvent) => void) | null) => {
+    signalListenerRef.current = listener;
+  }, []);
+
   const clearHistory = useCallback(async () => {
     const response = await fetch(`${apiBaseUrl}/api/groups/${groupId}/messages`, {
       method: "DELETE",
@@ -117,5 +184,17 @@ export function useChatWebSocket(groupId: string, userId: string, token = "") {
     return true;
   }, [groupId, token]);
 
-  return { messages, scores, serverError, connectionState, sendEvent, sendTyping, typingNames, clearHistory };
+  return {
+    messages,
+    scores,
+    serverError,
+    connectionState,
+    sendEvent,
+    sendTyping,
+    typingNames,
+    clearHistory,
+    callParticipants,
+    sendSignal,
+    setCallSignalListener,
+  };
 }

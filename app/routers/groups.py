@@ -69,6 +69,7 @@ def get_chat_history(group_id: UUID, authorization: str | None = Header(default=
     )
     return [{"type": message.event_type, "user_id": str(message.user_id), "username": username,
              "message_id": str(message.id), "target_message_id": message.target_message_id,
+             "reply_to_id": message.reply_to_id,
              "content": message.content, "media_url": message.media_url,
              "sent_at": message.created_at.isoformat()} for message, username in rows]
 
