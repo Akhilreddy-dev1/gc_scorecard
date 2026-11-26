@@ -96,8 +96,12 @@ def verify_member(payload: dict, db: Session = Depends(get_db)) -> dict:
     group = db.get(Group, PRIVATE_GROUP_ID)
     if group is None:
         group = Group(id=PRIVATE_GROUP_ID, name="The unfiltered hoomans"); db.add(group)
-    user = db.get(User, user_id)
-    if user is None: user = User(id=user_id, username=name); db.add(user)
+    user = db.get(User, user_id) or db.scalar(select(User).where(User.username == name))
+    if user is None:
+        user = User(id=user_id, username=name)
+        db.add(user)
+    else:
+        user_id = user.id
     if db.scalar(select(GroupMember).where(GroupMember.user_id == user_id, GroupMember.group_id == PRIVATE_GROUP_ID)) is None:
         db.add(GroupMember(user_id=user_id, group_id=PRIVATE_GROUP_ID))
     db.commit()
