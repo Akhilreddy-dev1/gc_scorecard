@@ -18,10 +18,28 @@ function PhotoAvatar({ member, onError, small = false }: { member: GroupMember; 
   </span>;
 }
 
+function EyeIcon({ visible }: { visible: boolean }) {
+  return visible ? (
+    <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94" />
+      <path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19" />
+      <line x1="1" y1="1" x2="23" y2="23" />
+    </svg>
+  ) : (
+    <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" />
+      <circle cx="12" cy="12" r="3" />
+    </svg>
+  );
+}
+
 function ChangePasswordModal({ member, onClose }: { member: GroupMember; onClose: () => void }) {
   const [currentPassword, setCurrentPassword] = useState("");
   const [newPassword, setNewPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
+  const [showCurrent, setShowCurrent] = useState(false);
+  const [showNew, setShowNew] = useState(false);
+  const [showConfirm, setShowConfirm] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [success, setSuccess] = useState("");
@@ -52,7 +70,7 @@ function ChangePasswordModal({ member, onClose }: { member: GroupMember; onClose
       });
       const body = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(body.detail ?? `Could not change password (${response.status})`);
-      setSuccess("Password updated! Use your new password next time you sign in.");
+      setSuccess("Password updated!");
       setCurrentPassword("");
       setNewPassword("");
       setConfirmPassword("");
@@ -67,45 +85,56 @@ function ChangePasswordModal({ member, onClose }: { member: GroupMember; onClose
     <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Change password" onClick={onClose}>
       <form className="glass-panel password-modal" onSubmit={submit} onClick={(e) => e.stopPropagation()}>
         <div className="modal-header">
-          <div>
-            <p className="eyebrow">ACCOUNT SECURITY</p>
-            <h2>Change password</h2>
-          </div>
+          <h2>Change password</h2>
           <button type="button" className="reply-bar-close" aria-label="Close" onClick={onClose}>×</button>
         </div>
-        <p className="muted">Enter your original password and choose a new password for <strong>{member.name}</strong>.</p>
-        <input
-          type="password"
-          required
-          autoFocus
-          autoComplete="current-password"
-          placeholder="Original / current password"
-          value={currentPassword}
-          onChange={(e) => setCurrentPassword(e.target.value)}
-        />
-        <input
-          type="password"
-          required
-          minLength={4}
-          autoComplete="new-password"
-          placeholder="New password (min 4 chars)"
-          value={newPassword}
-          onChange={(e) => setNewPassword(e.target.value)}
-        />
-        <input
-          type="password"
-          required
-          minLength={4}
-          autoComplete="new-password"
-          placeholder="Confirm new password"
-          value={confirmPassword}
-          onChange={(e) => setConfirmPassword(e.target.value)}
-        />
+        <div className="modal-input-row">
+          <input
+            type={showCurrent ? "text" : "password"}
+            required
+            autoFocus
+            autoComplete="current-password"
+            placeholder="Original password"
+            value={currentPassword}
+            onChange={(e) => setCurrentPassword(e.target.value)}
+          />
+          <button type="button" className="modal-eye-btn" onClick={() => setShowCurrent((v) => !v)} aria-label={showCurrent ? "Hide original password" : "Show original password"}>
+            <EyeIcon visible={showCurrent} />
+          </button>
+        </div>
+        <div className="modal-input-row">
+          <input
+            type={showNew ? "text" : "password"}
+            required
+            minLength={4}
+            autoComplete="new-password"
+            placeholder="New password (min 4 chars)"
+            value={newPassword}
+            onChange={(e) => setNewPassword(e.target.value)}
+          />
+          <button type="button" className="modal-eye-btn" onClick={() => setShowNew((v) => !v)} aria-label={showNew ? "Hide new password" : "Show new password"}>
+            <EyeIcon visible={showNew} />
+          </button>
+        </div>
+        <div className="modal-input-row">
+          <input
+            type={showConfirm ? "text" : "password"}
+            required
+            minLength={4}
+            autoComplete="new-password"
+            placeholder="Confirm new password"
+            value={confirmPassword}
+            onChange={(e) => setConfirmPassword(e.target.value)}
+          />
+          <button type="button" className="modal-eye-btn" onClick={() => setShowConfirm((v) => !v)} aria-label={showConfirm ? "Hide confirm password" : "Show confirm password"}>
+            <EyeIcon visible={showConfirm} />
+          </button>
+        </div>
         {error && <p className="error-message" role="alert">{error}</p>}
         {success && <p className="success-message" role="status">{success}</p>}
         <div className="modal-actions">
           <button type="button" className="ghost-button" onClick={onClose}>Close</button>
-          <button type="submit" className="primary-action" disabled={busy || !currentPassword || !newPassword || !confirmPassword}>
+          <button type="submit" className="modal-submit-btn" disabled={busy || !currentPassword || !newPassword || !confirmPassword}>
             {busy ? "Saving…" : "Update password"}
           </button>
         </div>
@@ -125,9 +154,13 @@ export default function App() {
   const [now, setNow] = useState(Date.now());
   const [passwordModalMember, setPasswordModalMember] = useState<GroupMember | null>(null);
   const chat = useChatWebSocket(session?.group_id ?? "", session?.user_id ?? "", session?.access_token ?? "");
-  useEffect(() => { const id = window.setInterval(() => setNow(Date.now()), 1000); return () => clearInterval(id); }, []);
   const isScorecard = window.location.pathname === "/scorecard";
   const unlocked = Boolean(session?.member.role === "owner" || now >= RESULTS_UNLOCK_DATE.getTime());
+  useEffect(() => {
+    if (!isScorecard || unlocked) return;
+    const id = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, [isScorecard, unlocked]);
 
   async function login(event: FormEvent) {
     event.preventDefault(); if (!selected) return;
@@ -156,7 +189,6 @@ export default function App() {
         </div>
         <nav className="header-actions">
           <a className="ghost-button" href="/scorecard" target="_blank" rel="noopener noreferrer">Scorecard ↗</a>
-          <button className="ghost-button" type="button" onClick={() => setPasswordModalMember(session.member)}>Password</button>
           <button className="ghost-button" type="button" onClick={lock}>Lock</button>
         </nav>
       </header>
@@ -201,8 +233,12 @@ export default function App() {
               <PhotoAvatar member={selected} />
               <strong>{selected.name}</strong>
               <div className="password-row">
-                <input type={showPassword ? "text" : "password"} autoFocus autoComplete="current-password" placeholder="Password" value={password} onChange={(e) => setPassword(e.target.value)} />
-                <button type="button" className="password-toggle" onClick={() => setShowPassword((value) => !value)} aria-label={showPassword ? "Hide password" : "Show password"}>{showPassword ? "Hide" : "Show"}</button>
+                <div className="password-input-wrap">
+                  <input type={showPassword ? "text" : "password"} autoFocus autoComplete="current-password" placeholder="Password" value={password} onChange={(e) => setPassword(e.target.value)} />
+                  <button type="button" className="inline-eye-btn" onClick={() => setShowPassword((value) => !value)} aria-label={showPassword ? "Hide password" : "Show password"}>
+                    <EyeIcon visible={showPassword} />
+                  </button>
+                </div>
                 <button className="primary-action" disabled={busy || !password} aria-label="Sign in">{busy ? "…" : "→"}</button>
               </div>
               {error && <p className="error-message">{error}</p>}

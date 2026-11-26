@@ -94,6 +94,7 @@ def create_app(
         return {"status": "ok"}
 
     active_calls: dict[str, dict[str, dict[str, str]]] = defaultdict(dict)
+    last_call_join_at: dict[str, float] = {}
 
     @app.websocket("/ws/groups/{group_id}")
     async def group_chat(websocket: WebSocket, group_id: str) -> None:
@@ -129,7 +130,9 @@ def create_app(
                             "avatar": avatar,
                             "mode": mode,
                         }
-                        if was_empty:
+                        now_ts = datetime.now(timezone.utc).timestamp()
+                        if was_empty and now_ts - last_call_join_at.get(group_id, 0.0) >= 2.0:
+                            last_call_join_at[group_id] = now_ts
                             label = "video call" if mode == "video" else "voice call"
                             call_text = f"{username} started a {label}"
                             with session_factory() as db:

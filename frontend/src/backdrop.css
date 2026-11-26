@@ -443,3 +443,52 @@ input { font-size: 16px; }
 .modal-actions { display: flex; justify-content: flex-end; gap: .5rem; margin-top: .25rem; }
 .success-message { margin: 0; color: #4ade80; font-size: .88rem; }
 .login-sub-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: .5rem; }
+
+.modal-input-row, .password-input-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.modal-input-row input, .password-input-wrap input {
+  width: 100%;
+  padding-right: 2.85rem !important;
+}
+.modal-eye-btn, .inline-eye-btn {
+  position: absolute;
+  right: 6px;
+  top: 50%;
+  transform: translateY(-50%);
+  display: inline-grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: rgba(245, 245, 247, 0.72);
+  cursor: pointer;
+  transition: color .14s ease, background .14s ease;
+}
+.modal-eye-btn:hover, .inline-eye-btn:hover {
+  color: #ffffff;
+  background: rgba(255, 255, 255, 0.12);
+}
+.modal-submit-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 44px;
+  padding: .65rem 1.2rem;
+  border: 1px solid rgba(255, 255, 255, 0.28);
+  border-radius: 999px;
+  background: #f5f5f7;
+  color: #111318;
+  font-weight: 700;
+  cursor: pointer;
+  transition: background .15s ease, transform .15s ease, opacity .15s ease;
+}
+.modal-submit-btn:hover:not(:disabled) { background: #ffffff; transform: translateY(-1px); }
+.modal-submit-btn:disabled { opacity: .45; cursor: not-allowed; }
