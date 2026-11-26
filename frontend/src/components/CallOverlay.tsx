@@ -4,6 +4,22 @@ import type { CallParticipant, CallSignalEvent } from "../hooks/useChatWebSocket
 const ICE_SERVERS: RTCIceServer[] = [
   { urls: "stun:stun.l.google.com:19302" },
   { urls: "stun:stun1.l.google.com:19302" },
+  { urls: "stun:stun2.l.google.com:19302" },
+  {
+    urls: "turn:openrelay.metered.ca:80",
+    username: "openrelayproject",
+    credential: "openrelayproject",
+  },
+  {
+    urls: "turn:openrelay.metered.ca:443",
+    username: "openrelayproject",
+    credential: "openrelayproject",
+  },
+  {
+    urls: "turn:openrelay.metered.ca:443?transport=tcp",
+    username: "openrelayproject",
+    credential: "openrelayproject",
+  },
 ];
 
 type RemotePeer = {
@@ -11,6 +27,8 @@ type RemotePeer = {
   username: string;
   avatar: string;
   stream: MediaStream;
+  trackVersion: number;
+  status: string;
 };
 
 type CallOverlayProps = {
@@ -27,38 +45,59 @@ type CallOverlayProps = {
 
 function MediaTile({
   stream,
+  trackVersion = 0,
   name,
   avatar,
   muted = false,
   isLocal = false,
+  status,
 }: {
   stream: MediaStream | null;
+  trackVersion?: number;
   name: string;
   avatar: string;
   muted?: boolean;
   isLocal?: boolean;
+  status?: string;
 }) {
   const videoRef = useRef<HTMLVideoElement>(null);
+  const audioRef = useRef<HTMLAudioElement>(null);
   const [hasVideo, setHasVideo] = useState(false);
 
   useEffect(() => {
-    const el = videoRef.current;
-    if (!el || !stream) return;
-    el.srcObject = stream;
-    const checkTracks = () => {
-      const videoTrack = stream.getVideoTracks()[0];
-      setHasVideo(Boolean(videoTrack && videoTrack.enabled && videoTrack.readyState === "live"));
+    if (!stream) {
+      setHasVideo(false);
+      return;
+    }
+
+    const updateTracks = () => {
+      const videoTrack = stream.getVideoTracks().find((t) => t.readyState === "live" && t.enabled);
+      setHasVideo(Boolean(videoTrack));
+
+      if (videoRef.current) {
+        if (videoRef.current.srcObject !== stream) {
+          videoRef.current.srcObject = stream;
+        }
+        videoRef.current.play().catch(() => {});
+      }
+      if (!muted && audioRef.current) {
+        if (audioRef.current.srcObject !== stream) {
+          audioRef.current.srcObject = stream;
+        }
+        audioRef.current.play().catch(() => {});
+      }
     };
-    checkTracks();
-    stream.addEventListener("addtrack", checkTracks);
-    stream.addEventListener("removetrack", checkTracks);
-    const interval = window.setInterval(checkTracks, 600);
+
+    updateTracks();
+    stream.addEventListener("addtrack", updateTracks);
+    stream.addEventListener("removetrack", updateTracks);
+    const timer = window.setInterval(updateTracks, 500);
     return () => {
-      stream.removeEventListener("addtrack", checkTracks);
-      stream.removeEventListener("removetrack", checkTracks);
-      window.clearInterval(interval);
+      stream.removeEventListener("addtrack", updateTracks);
+      stream.removeEventListener("removetrack", updateTracks);
+      window.clearInterval(timer);
     };
-  }, [stream]);
+  }, [stream, trackVersion, muted]);
 
   return (
     <div className={`call-tile${hasVideo ? " has-video" : ""}`}>
@@ -66,15 +105,18 @@ function MediaTile({
         ref={videoRef}
         autoPlay
         playsInline
-        muted={muted}
+        muted={muted || !hasVideo}
         className={`call-video${isLocal ? " mirrored" : ""}${hasVideo ? "" : " hidden-video"}`}
       />
+      {!muted && <audio ref={audioRef} autoPlay playsInline />}
       {!hasVideo && (
         <div className="call-avatar-wrap">
           <img className="call-avatar" src={avatar} alt={name} />
         </div>
       )}
-      <span className="call-name">{name}{isLocal ? " (You)" : ""}</span>
+      <span className="call-name">
+        {name}{isLocal ? " (You)" : ""}{status && status !== "connected" ? ` · ${status}` : ""}
+      </span>
     </div>
   );
 }
@@ -92,6 +134,9 @@ export function CallOverlay({
 }: CallOverlayProps) {
   const localStreamRef = useRef<MediaStream | null>(null);
   const peersRef = useRef<Map<string, RTCPeerConnection>>(new Map());
+  const remoteStreamsRef = useRef<Map<string, MediaStream>>(new Map());
+  const pendingIceRef = useRef<Map<string, RTCIceCandidateInit[]>>(new Map());
+
   const onLeaveRef = useRef(onLeave);
   const sendSignalRef = useRef(sendSignal);
   const setCallSignalListenerRef = useRef(setCallSignalListener);
@@ -102,6 +147,7 @@ export function CallOverlay({
   participantsRef.current = participants;
 
   const [localStream, setLocalStream] = useState<MediaStream | null>(null);
+  const [localTrackVersion, setLocalTrackVersion] = useState(0);
   const [remotes, setRemotes] = useState<RemotePeer[]>([]);
   const [micMuted, setMicMuted] = useState(false);
   const [camOff, setCamOff] = useState(false);
@@ -110,6 +156,8 @@ export function CallOverlay({
   const cleanupCall = useCallback(() => {
     peersRef.current.forEach((pc) => pc.close());
     peersRef.current.clear();
+    remoteStreamsRef.current.clear();
+    pendingIceRef.current.clear();
     localStreamRef.current?.getTracks().forEach((track) => track.stop());
     localStreamRef.current = null;
     setLocalStream(null);
@@ -118,12 +166,31 @@ export function CallOverlay({
     setCamOff(false);
   }, []);
 
+  const flushPendingIce = useCallback(async (remoteUserId: string, pc: RTCPeerConnection) => {
+    const queued = pendingIceRef.current.get(remoteUserId);
+    if (!queued || queued.length === 0) return;
+    pendingIceRef.current.delete(remoteUserId);
+    for (const candidate of queued) {
+      try {
+        await pc.addIceCandidate(new RTCIceCandidate(candidate));
+      } catch {
+        // Ignore stale candidate
+      }
+    }
+  }, []);
+
   const createPeerConnection = useCallback((remoteUserId: string, remoteName: string, remoteAvatar: string) => {
     const existing = peersRef.current.get(remoteUserId);
     if (existing) return existing;
 
     const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
     peersRef.current.set(remoteUserId, pc);
+
+    let remoteStream = remoteStreamsRef.current.get(remoteUserId);
+    if (!remoteStream) {
+      remoteStream = new MediaStream();
+      remoteStreamsRef.current.set(remoteUserId, remoteStream);
+    }
 
     localStreamRef.current?.getTracks().forEach((track) => {
       if (localStreamRef.current) pc.addTrack(track, localStreamRef.current);
@@ -140,18 +207,46 @@ export function CallOverlay({
     };
 
     pc.ontrack = (event) => {
-      const [remoteStream] = event.streams;
-      if (!remoteStream) return;
+      const targetStream = remoteStreamsRef.current.get(remoteUserId) ?? new MediaStream();
+      remoteStreamsRef.current.set(remoteUserId, targetStream);
+      if (event.streams[0]) {
+        event.streams[0].getTracks().forEach((t) => {
+          if (!targetStream.getTracks().some((existingTrack) => existingTrack.id === t.id)) {
+            targetStream.addTrack(t);
+          }
+        });
+      } else if (!targetStream.getTracks().some((existingTrack) => existingTrack.id === event.track.id)) {
+        targetStream.addTrack(event.track);
+      }
+
       setRemotes((current) => {
+        const prev = current.find((p) => p.userId === remoteUserId);
         const next = current.filter((p) => p.userId !== remoteUserId);
-        return [...next, { userId: remoteUserId, username: remoteName, avatar: remoteAvatar, stream: remoteStream }];
+        return [
+          ...next,
+          {
+            userId: remoteUserId,
+            username: remoteName,
+            avatar: remoteAvatar,
+            stream: targetStream,
+            trackVersion: (prev?.trackVersion ?? 0) + 1,
+            status: pc.connectionState,
+          },
+        ];
       });
     };
 
     pc.onconnectionstatechange = () => {
-      if (pc.connectionState === "failed" || pc.connectionState === "closed") {
+      const state = pc.connectionState;
+      if (state === "failed" || state === "closed") {
         peersRef.current.delete(remoteUserId);
+        remoteStreamsRef.current.delete(remoteUserId);
+        pendingIceRef.current.delete(remoteUserId);
         setRemotes((current) => current.filter((p) => p.userId !== remoteUserId));
+      } else {
+        setRemotes((current) =>
+          current.map((p) => (p.userId === remoteUserId ? { ...p, status: state } : p)),
+        );
       }
     };
 
@@ -169,25 +264,34 @@ export function CallOverlay({
     let joined = false;
     setCallError("");
 
-    navigator.mediaDevices
-      .getUserMedia({ audio: true, video: activeMode === "video" })
-      .then((stream) => {
+    const startMedia = async () => {
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+          video: activeMode === "video" ? { facingMode: "user" } : false,
+        });
         if (cancelled) {
           stream.getTracks().forEach((t) => t.stop());
           return;
         }
         localStreamRef.current = stream;
         setLocalStream(stream);
+        setLocalTrackVersion((v) => v + 1);
         setCamOff(activeMode !== "video");
         joined = true;
         sendSignalRef.current({ type: "call_join", content: activeMode });
-      })
-      .catch(() => {
+      } catch (err) {
         if (!cancelled) {
-          setCallError("Microphone or camera permission was denied.");
+          const msg = err instanceof DOMException && err.name === "NotFoundError"
+            ? "No microphone or camera found on this device."
+            : "Microphone or camera permission was denied. Allow access in your browser bar and try again.";
+          setCallError(msg);
           onLeaveRef.current();
         }
-      });
+      }
+    };
+
+    void startMedia();
 
     return () => {
       cancelled = true;
@@ -204,28 +308,31 @@ export function CallOverlay({
         const list = event.participants ?? [];
         const activeIds = new Set(list.map((p) => p.user_id));
 
-        // Remove peers who left
         for (const [peerId, pc] of peersRef.current.entries()) {
           if (!activeIds.has(peerId)) {
             pc.close();
             peersRef.current.delete(peerId);
+            remoteStreamsRef.current.delete(peerId);
+            pendingIceRef.current.delete(peerId);
             setRemotes((cur) => cur.filter((r) => r.userId !== peerId));
           }
         }
 
-        // Initiate WebRTC offer to any other participant where our userId is smaller (avoids glare)
         if (!localStreamRef.current) return;
         for (const participant of list) {
           if (participant.user_id === currentUserId) continue;
           if (!peersRef.current.has(participant.user_id) && currentUserId < participant.user_id) {
             const pc = createPeerConnection(participant.user_id, participant.username, participant.avatar);
             try {
-              const offer = await pc.createOffer();
+              const offer = await pc.createOffer({
+                offerToReceiveAudio: true,
+                offerToReceiveVideo: true,
+              });
               await pc.setLocalDescription(offer);
               sendSignalRef.current({
                 type: "call_offer",
                 to_user_id: participant.user_id,
-                signal: offer,
+                signal: { type: offer.type, sdp: offer.sdp },
               });
             } catch {
               setCallError("Could not negotiate call connection.");
@@ -246,25 +353,34 @@ export function CallOverlay({
       try {
         if (event.type === "call_offer") {
           await pc.setRemoteDescription(new RTCSessionDescription(event.signal as RTCSessionDescriptionInit));
+          await flushPendingIce(event.from_user_id, pc);
           const answer = await pc.createAnswer();
           await pc.setLocalDescription(answer);
           sendSignalRef.current({
             type: "call_answer",
             to_user_id: event.from_user_id,
-            signal: answer,
+            signal: { type: answer.type, sdp: answer.sdp },
           });
         } else if (event.type === "call_answer") {
           await pc.setRemoteDescription(new RTCSessionDescription(event.signal as RTCSessionDescriptionInit));
+          await flushPendingIce(event.from_user_id, pc);
         } else if (event.type === "call_ice") {
-          await pc.addIceCandidate(new RTCIceCandidate(event.signal as RTCIceCandidateInit));
+          const candidate = event.signal as RTCIceCandidateInit;
+          if (pc.remoteDescription && pc.remoteDescription.type) {
+            await pc.addIceCandidate(new RTCIceCandidate(candidate));
+          } else {
+            const q = pendingIceRef.current.get(event.from_user_id) ?? [];
+            q.push(candidate);
+            pendingIceRef.current.set(event.from_user_id, q);
+          }
         }
       } catch {
-        // Ignore transient ICE race errors during renegotiation
+        // Ignore transient WebRTC negotiation races
       }
     });
 
     return () => setCallSignalListenerRef.current(null);
-  }, [activeMode, createPeerConnection, currentAvatar, currentUserId]);
+  }, [activeMode, createPeerConnection, currentAvatar, currentUserId, flushPendingIce]);
 
   const toggleMic = () => {
     const audioTrack = localStreamRef.current?.getAudioTracks()[0];
@@ -281,6 +397,7 @@ export function CallOverlay({
     }
     videoTrack.enabled = !videoTrack.enabled;
     setCamOff(!videoTrack.enabled);
+    setLocalTrackVersion((v) => v + 1);
   };
 
   const otherCallers = participants.filter((p) => p.user_id !== currentUserId);
@@ -318,6 +435,7 @@ export function CallOverlay({
       <div className="call-grid">
         <MediaTile
           stream={localStream}
+          trackVersion={localTrackVersion}
           name={currentUsername}
           avatar={currentAvatar}
           muted
@@ -327,11 +445,14 @@ export function CallOverlay({
           <MediaTile
             key={peer.userId}
             stream={peer.stream}
+            trackVersion={peer.trackVersion}
             name={peer.username}
             avatar={peer.avatar}
+            status={peer.status}
           />
         ))}
       </div>
+      {callError && <p className="error-message" role="alert">{callError}</p>}
       {remotes.length === 0 && (
         <p className="call-waiting">Waiting for friends to join the call…</p>
       )}
