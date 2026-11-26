@@ -92,6 +92,15 @@ export function CallOverlay({
 }: CallOverlayProps) {
   const localStreamRef = useRef<MediaStream | null>(null);
   const peersRef = useRef<Map<string, RTCPeerConnection>>(new Map());
+  const onLeaveRef = useRef(onLeave);
+  const sendSignalRef = useRef(sendSignal);
+  const setCallSignalListenerRef = useRef(setCallSignalListener);
+  const participantsRef = useRef(participants);
+  onLeaveRef.current = onLeave;
+  sendSignalRef.current = sendSignal;
+  setCallSignalListenerRef.current = setCallSignalListener;
+  participantsRef.current = participants;
+
   const [localStream, setLocalStream] = useState<MediaStream | null>(null);
   const [remotes, setRemotes] = useState<RemotePeer[]>([]);
   const [micMuted, setMicMuted] = useState(false);
@@ -122,7 +131,7 @@ export function CallOverlay({
 
     pc.onicecandidate = (event) => {
       if (event.candidate) {
-        sendSignal({
+        sendSignalRef.current({
           type: "call_ice",
           to_user_id: remoteUserId,
           signal: event.candidate.toJSON(),
@@ -147,16 +156,17 @@ export function CallOverlay({
     };
 
     return pc;
-  }, [sendSignal]);
+  }, []);
 
   useEffect(() => {
     if (!activeMode) {
       cleanupCall();
-      setCallSignalListener(null);
+      setCallSignalListenerRef.current(null);
       return;
     }
 
     let cancelled = false;
+    let joined = false;
     setCallError("");
 
     navigator.mediaDevices
@@ -169,26 +179,27 @@ export function CallOverlay({
         localStreamRef.current = stream;
         setLocalStream(stream);
         setCamOff(activeMode !== "video");
-        sendSignal({ type: "call_join", content: activeMode });
+        joined = true;
+        sendSignalRef.current({ type: "call_join", content: activeMode });
       })
       .catch(() => {
         if (!cancelled) {
           setCallError("Microphone or camera permission was denied.");
-          onLeave();
+          onLeaveRef.current();
         }
       });
 
     return () => {
       cancelled = true;
-      sendSignal({ type: "call_leave" });
+      if (joined) sendSignalRef.current({ type: "call_leave" });
       cleanupCall();
     };
-  }, [activeMode, cleanupCall, onLeave, sendSignal, setCallSignalListener]);
+  }, [activeMode, cleanupCall]);
 
   useEffect(() => {
     if (!activeMode) return;
 
-    setCallSignalListener(async (event) => {
+    setCallSignalListenerRef.current(async (event) => {
       if (event.type === "call_state") {
         const list = event.participants ?? [];
         const activeIds = new Set(list.map((p) => p.user_id));
@@ -211,7 +222,7 @@ export function CallOverlay({
             try {
               const offer = await pc.createOffer();
               await pc.setLocalDescription(offer);
-              sendSignal({
+              sendSignalRef.current({
                 type: "call_offer",
                 to_user_id: participant.user_id,
                 signal: offer,
@@ -225,7 +236,7 @@ export function CallOverlay({
       }
 
       if (event.to_user_id !== currentUserId || !event.from_user_id || !event.signal) return;
-      const peerInfo = participants.find((p) => p.user_id === event.from_user_id);
+      const peerInfo = participantsRef.current.find((p) => p.user_id === event.from_user_id);
       const pc = createPeerConnection(
         event.from_user_id,
         peerInfo?.username ?? event.from_username ?? "Member",
@@ -237,7 +248,7 @@ export function CallOverlay({
           await pc.setRemoteDescription(new RTCSessionDescription(event.signal as RTCSessionDescriptionInit));
           const answer = await pc.createAnswer();
           await pc.setLocalDescription(answer);
-          sendSignal({
+          sendSignalRef.current({
             type: "call_answer",
             to_user_id: event.from_user_id,
             signal: answer,
@@ -252,8 +263,8 @@ export function CallOverlay({
       }
     });
 
-    return () => setCallSignalListener(null);
-  }, [activeMode, createPeerConnection, currentAvatar, currentUserId, participants, sendSignal, setCallSignalListener]);
+    return () => setCallSignalListenerRef.current(null);
+  }, [activeMode, createPeerConnection, currentAvatar, currentUserId]);
 
   const toggleMic = () => {
     const audioTrack = localStreamRef.current?.getAudioTracks()[0];
