@@ -1,3 +1,6 @@
+import base64
+import hashlib
+import hmac
 import secrets
 from datetime import datetime, timezone
 from uuid import UUID, uuid5, NAMESPACE_URL
@@ -85,18 +88,47 @@ async def delete_chat_history(group_id: UUID, authorization: str | None = Header
     await manager.broadcast(str(group_id), {"type": "history_cleared"})
     return {"status": "cleared"}
 
+def hash_password(password: str) -> str:
+    salt = secrets.token_bytes(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 200_000)
+    return f"pbkdf2_sha256$200000${base64.urlsafe_b64encode(salt).decode()}${base64.urlsafe_b64encode(digest).decode()}"
+
+
+def verify_hashed_password(password: str, encoded: str) -> bool:
+    try:
+        scheme, iter_str, salt_b64, digest_b64 = encoded.split("$", 3)
+        if scheme != "pbkdf2_sha256":
+            return False
+        salt = base64.urlsafe_b64decode(salt_b64.encode())
+        expected = base64.urlsafe_b64decode(digest_b64.encode())
+        actual = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, int(iter_str))
+        return hmac.compare_digest(actual, expected)
+    except (ValueError, TypeError):
+        return False
+
+
+def check_member_password(member_id: str, password: str, user: User | None) -> bool:
+    if member_id not in ROSTER:
+        return False
+    if user is not None and user.password_hash:
+        return verify_hashed_password(password, user.password_hash)
+    expected_password = PASSWORDS.get(member_id, "")
+    return bool(expected_password) and secrets.compare_digest(password, expected_password)
+
+
 @router.post("/auth/verify")
 def verify_member(payload: dict, db: Session = Depends(get_db)) -> dict:
     member_id = str(payload.get("member_id", "")); password = str(payload.get("password", ""))
-    expected_password = PASSWORDS.get(member_id, "")
-    if member_id not in ROSTER or not secrets.compare_digest(password, expected_password):
+    if member_id not in ROSTER:
         raise HTTPException(status_code=401, detail="Avatar or password is incorrect")
     name, role, avatar = ROSTER[member_id]
     user_id = uuid5(NAMESPACE_URL, f"UNFILTERED_HOOMANS_MAIN:{member_id}")
+    user = db.get(User, user_id) or db.scalar(select(User).where(User.username == name))
+    if not check_member_password(member_id, password, user):
+        raise HTTPException(status_code=401, detail="Avatar or password is incorrect")
     group = db.get(Group, PRIVATE_GROUP_ID)
     if group is None:
         group = Group(id=PRIVATE_GROUP_ID, name="The unfiltered hoomans"); db.add(group)
-    user = db.get(User, user_id) or db.scalar(select(User).where(User.username == name))
     if user is None:
         user = User(id=user_id, username=name)
         db.add(user)
@@ -107,6 +139,28 @@ def verify_member(payload: dict, db: Session = Depends(get_db)) -> dict:
     db.commit()
     return {"user_id": str(user_id), "username": name, "group_id": str(PRIVATE_GROUP_ID), "group_name": group.name,
             "access_token": issue_auth_token(user_id, member_id), "member": {"id": member_id, "name": name, "role": role, "avatar": avatar}}
+
+
+@router.post("/auth/change-password")
+def change_member_password(payload: dict, db: Session = Depends(get_db)) -> dict[str, str]:
+    member_id = str(payload.get("member_id", "")).strip()
+    current_password = str(payload.get("current_password", ""))
+    new_password = str(payload.get("new_password", ""))
+    if member_id not in ROSTER:
+        raise HTTPException(status_code=404, detail="Member not found")
+    if len(new_password.strip()) < 4:
+        raise HTTPException(status_code=422, detail="New password must be at least 4 characters")
+    name, _, _ = ROSTER[member_id]
+    user_id = uuid5(NAMESPACE_URL, f"UNFILTERED_HOOMANS_MAIN:{member_id}")
+    user = db.get(User, user_id) or db.scalar(select(User).where(User.username == name))
+    if not check_member_password(member_id, current_password, user):
+        raise HTTPException(status_code=401, detail="Original password is incorrect")
+    if user is None:
+        user = User(id=user_id, username=name)
+        db.add(user)
+    user.password_hash = hash_password(new_password)
+    db.commit()
+    return {"status": "ok", "message": "Password updated successfully"}
 
 
 @router.post("/session", response_model=SessionResponse)

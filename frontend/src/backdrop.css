@@ -363,3 +363,83 @@ input { font-size: 16px; }
 .crop-vaagdevi { object-position: 52% 22%; transform: scale(1.38); transform-origin: center center; }
 .crop-dheeraj { object-position: 53% 27%; transform: scale(1.85); transform-origin: center center; }
 .crop-hasini { object-position: 50% 24%; transform: scale(1.32); transform-origin: center center; }
+
+/* Voice/Video/Alerts pills, call system chat events, and Change Password modal */
+.call-pill-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: .32rem;
+  min-height: 32px;
+  padding: .28rem .65rem;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.09);
+  color: #F5F5F7;
+  font-size: .78rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: transform .14s ease, background .14s ease, border-color .14s ease;
+}
+.call-pill-btn:hover:not(:disabled), .call-pill-btn.active {
+  border-color: #22c55e;
+  background: rgba(34, 197, 94, 0.22);
+  color: #fff;
+  transform: translateY(-1px);
+}
+.call-pill-btn.notify-btn.active {
+  border-color: #F59E0B;
+  background: rgba(245, 158, 11, 0.22);
+  color: #F59E0B;
+}
+.call-pill-btn:disabled { opacity: .4; cursor: not-allowed; }
+.call-banner-actions { display: inline-flex; gap: .4rem; flex-shrink: 0; }
+.call-join-btn.video { background: #3b82f6; color: #fff; }
+
+.call-event-row {
+  display: flex;
+  justify-content: center;
+  width: 100%;
+  margin: .3rem 0;
+}
+.call-event-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: .4rem;
+  padding: .3rem .8rem;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.07);
+  color: #d9dce0;
+  font-size: .78rem;
+}
+.call-event-pill time { color: #9ca3af; font-size: .72rem; }
+
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 80;
+  display: grid;
+  place-items: center;
+  padding: 1rem;
+  background: rgba(0, 0, 0, 0.65);
+  backdrop-filter: blur(8px);
+}
+.password-modal {
+  width: min(420px, 100%);
+  display: grid;
+  gap: .75rem;
+  padding: 1.35rem;
+}
+.password-modal h2 { margin: 0; font-size: 1.35rem; }
+.password-modal input {
+  width: 100%;
+  padding: .75rem 1rem;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  border-radius: 14px;
+  background: rgba(0, 0, 0, 0.3);
+  color: #F5F5F7;
+}
+.modal-header { display: flex; align-items: flex-start; justify-content: space-between; gap: .75rem; }
+.modal-actions { display: flex; justify-content: flex-end; gap: .5rem; margin-top: .25rem; }
+.success-message { margin: 0; color: #4ade80; font-size: .88rem; }
+.login-sub-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: .5rem; }

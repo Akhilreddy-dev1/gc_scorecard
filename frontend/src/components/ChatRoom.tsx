@@ -32,6 +32,8 @@ type ChatRoomProps = {
   callParticipants: CallParticipant[];
   sendSignal: (payload: Record<string, unknown>) => boolean;
   setCallSignalListener: (listener: ((event: CallSignalEvent) => void) | null) => void;
+  notificationPermission: NotificationPermission | "unsupported";
+  onRequestNotifications: () => Promise<NotificationPermission | "unsupported">;
 };
 
 function savedChatTheme() {
@@ -61,6 +63,8 @@ export function ChatRoom({
   callParticipants,
   sendSignal,
   setCallSignalListener,
+  notificationPermission,
+  onRequestNotifications,
 }: ChatRoomProps) {
   const [text, setText] = useState("");
   const [uploadError, setUploadError] = useState("");
@@ -198,24 +202,42 @@ export function ChatRoom({
         <div className="chat-heading-actions">
           <button
             type="button"
-            className={`call-launch-btn${callMode === "audio" ? " active" : ""}`}
+            className={`call-pill-btn${callMode === "audio" ? " active" : ""}`}
             disabled={connectionState !== "open"}
             aria-label="Start voice call"
-            title="Voice call"
+            title="Start voice call"
             onClick={() => setCallMode((m) => (m === "audio" ? null : "audio"))}
           >
-            📞
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="currentColor" aria-hidden="true">
+              <path d="M6.62 10.79a15.05 15.05 0 0 0 6.59 6.59l2.2-2.2a1 1 0 0 1 1.01-.24c1.12.37 2.33.57 3.58.57a1 1 0 0 1 1 1V20a1 1 0 0 1-1 1C10.61 21 3 13.39 3 4a1 1 0 0 1 1-1h3.5a1 1 0 0 1 1 1c0 1.25.2 2.46.57 3.58a1 1 0 0 1-.25 1.01l-2.2 2.2z" />
+            </svg>
+            <span>Voice</span>
           </button>
           <button
             type="button"
-            className={`call-launch-btn${callMode === "video" ? " active" : ""}`}
+            className={`call-pill-btn${callMode === "video" ? " active" : ""}`}
             disabled={connectionState !== "open"}
             aria-label="Start video call"
-            title="Video call"
+            title="Start video call"
             onClick={() => setCallMode((m) => (m === "video" ? null : "video"))}
           >
-            📹
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <polygon points="23 7 16 12 23 17 23 7" />
+              <rect x="1" y="5" width="15" height="14" rx="2" ry="2" />
+            </svg>
+            <span>Video</span>
           </button>
+          {notificationPermission !== "unsupported" && (
+            <button
+              type="button"
+              className={`call-pill-btn notify-btn${notificationPermission === "granted" ? " active" : ""}`}
+              aria-label="Toggle notifications"
+              title={notificationPermission === "granted" ? "Notifications enabled" : "Enable chat & call notifications"}
+              onClick={() => { void onRequestNotifications(); }}
+            >
+              <span>{notificationPermission === "granted" ? "🔔 On" : "🔔 Alerts"}</span>
+            </button>
+          )}
           <span className={`status-dot status-${connectionState}`} aria-label={`Connection ${connectionState}`} />
         </div>
       </div>
@@ -241,6 +263,18 @@ export function ChatRoom({
       <div className="message-list" aria-live="polite" onClick={() => { if (openPickerFor) { setOpenPickerFor(null); setShowMoreEmojis(false); } }}>
         {displayMessages.map((message, index) => {
           const msgId = message.message_id;
+          if (message.type === "call_event") {
+            const isVideo = message.content?.toLowerCase().includes("video");
+            return (
+              <div className="call-event-row" key={msgId ?? `call-${index}`}>
+                <span className="call-event-pill">
+                  <span>{isVideo ? "📹" : "📞"}</span>
+                  <span>{message.content}</span>
+                  {message.sent_at && <time>{new Date(message.sent_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</time>}
+                </span>
+              </div>
+            );
+          }
           const isOwn = message.user_id === currentUserId;
           const msgReactions = msgId ? reactionsByMessage.get(msgId) : undefined;
           const reactionEntries = msgReactions ? [...msgReactions.entries()] : [];

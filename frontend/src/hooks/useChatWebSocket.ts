@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { apiBaseUrl, backendIsConfigured, websocketBaseUrl } from "../config/api";
 
-export type ChatEventType = "text" | "reaction" | "media" | "typing_start" | "typing_stop";
+export type ChatEventType = "text" | "reaction" | "media" | "typing_start" | "typing_stop" | "call_event";
 export type ChatEvent = {
   type: ChatEventType;
   user_id: string;
@@ -38,6 +38,49 @@ export type CallSignalEvent = {
 };
 type ConnectionState = "connecting" | "open" | "closed" | "error";
 
+function playChime(isCall: boolean) {
+  try {
+    const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    const beep = (startOffset: number, freq: number, duration: number) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = "sine";
+      osc.frequency.value = freq;
+      gain.gain.setValueAtTime(0.001, ctx.currentTime + startOffset);
+      gain.gain.exponentialRampToValueAtTime(0.12, ctx.currentTime + startOffset + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + startOffset + duration);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(ctx.currentTime + startOffset);
+      osc.stop(ctx.currentTime + startOffset + duration);
+    };
+    if (isCall) {
+      beep(0, 660, 0.16);
+      beep(0.2, 880, 0.22);
+    } else {
+      beep(0, 587, 0.12);
+    }
+    window.setTimeout(() => { ctx.close().catch(() => {}); }, 700);
+  } catch {
+    // Ignore audio context autoplay restrictions
+  }
+}
+
+function showBrowserNotification(title: string, body: string) {
+  try {
+    if (typeof Notification === "undefined" || Notification.permission !== "granted") return;
+    const n = new Notification(title, { body, icon: "/avatars/akhil.jpg" });
+    n.onclick = () => {
+      window.focus();
+      n.close();
+    };
+  } catch {
+    // Ignore unsupported notification environments
+  }
+}
+
 export function useChatWebSocket(groupId: string, userId: string, token = "") {
   const socketRef = useRef<WebSocket | null>(null);
   const signalListenerRef = useRef<((event: CallSignalEvent) => void) | null>(null);
@@ -47,6 +90,9 @@ export function useChatWebSocket(groupId: string, userId: string, token = "") {
   const [connectionState, setConnectionState] = useState<ConnectionState>("closed");
   const [typingNames, setTypingNames] = useState<string[]>([]);
   const [callParticipants, setCallParticipants] = useState<CallParticipant[]>([]);
+  const [notificationPermission, setNotificationPermission] = useState<NotificationPermission | "unsupported">(() =>
+    typeof Notification === "undefined" ? "unsupported" : Notification.permission,
+  );
 
   useEffect(() => {
     if (!groupId || !userId) return;
@@ -120,6 +166,17 @@ export function useChatWebSocket(groupId: string, userId: string, token = "") {
             });
           } else {
             setMessages((current) => [...current, broadcast]);
+            if (broadcast.user_id !== userId && (broadcast.type === "text" || broadcast.type === "media" || broadcast.type === "call_event")) {
+              const isCall = broadcast.type === "call_event";
+              playChime(isCall);
+              if (document.hidden || isCall) {
+                const sender = broadcast.username ?? "The Unfiltered Hoomans";
+                const body = broadcast.type === "media"
+                  ? "Sent a photo/video"
+                  : (broadcast.content ?? "New update");
+                showBrowserNotification(isCall ? "The Unfiltered Hoomans" : sender, body);
+              }
+            }
           }
           if (broadcast.live_scores) setScores(broadcast.live_scores);
         } catch {
@@ -184,6 +241,16 @@ export function useChatWebSocket(groupId: string, userId: string, token = "") {
     return true;
   }, [groupId, token]);
 
+  const requestNotifications = useCallback(async () => {
+    if (typeof Notification === "undefined") {
+      setNotificationPermission("unsupported");
+      return "unsupported" as const;
+    }
+    const result = await Notification.requestPermission();
+    setNotificationPermission(result);
+    return result;
+  }, []);
+
   return {
     messages,
     scores,
@@ -196,5 +263,7 @@ export function useChatWebSocket(groupId: string, userId: string, token = "") {
     callParticipants,
     sendSignal,
     setCallSignalListener,
+    notificationPermission,
+    requestNotifications,
   };
 }

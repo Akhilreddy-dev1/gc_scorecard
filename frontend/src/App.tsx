@@ -18,6 +18,102 @@ function PhotoAvatar({ member, onError, small = false }: { member: GroupMember; 
   </span>;
 }
 
+function ChangePasswordModal({ member, onClose }: { member: GroupMember; onClose: () => void }) {
+  const [currentPassword, setCurrentPassword] = useState("");
+  const [newPassword, setNewPassword] = useState("");
+  const [confirmPassword, setConfirmPassword] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [success, setSuccess] = useState("");
+
+  async function submit(event: FormEvent) {
+    event.preventDefault();
+    setError("");
+    setSuccess("");
+    if (newPassword.trim().length < 4) {
+      setError("New password must be at least 4 characters.");
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      setError("New password and confirmation do not match.");
+      return;
+    }
+    setBusy(true);
+    try {
+      if (!backendIsConfigured) throw new Error("Backend is not connected.");
+      const response = await fetch(`${apiBaseUrl}/api/auth/change-password`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          member_id: member.id,
+          current_password: currentPassword,
+          new_password: newPassword,
+        }),
+      });
+      const body = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(body.detail ?? `Could not change password (${response.status})`);
+      setSuccess("Password updated! Use your new password next time you sign in.");
+      setCurrentPassword("");
+      setNewPassword("");
+      setConfirmPassword("");
+    } catch (e) {
+      setError(e instanceof TypeError ? "Could not reach the backend." : e instanceof Error ? e.message : "Could not change password");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Change password" onClick={onClose}>
+      <form className="glass-panel password-modal" onSubmit={submit} onClick={(e) => e.stopPropagation()}>
+        <div className="modal-header">
+          <div>
+            <p className="eyebrow">ACCOUNT SECURITY</p>
+            <h2>Change password</h2>
+          </div>
+          <button type="button" className="reply-bar-close" aria-label="Close" onClick={onClose}>×</button>
+        </div>
+        <p className="muted">Enter your original password and choose a new password for <strong>{member.name}</strong>.</p>
+        <input
+          type="password"
+          required
+          autoFocus
+          autoComplete="current-password"
+          placeholder="Original / current password"
+          value={currentPassword}
+          onChange={(e) => setCurrentPassword(e.target.value)}
+        />
+        <input
+          type="password"
+          required
+          minLength={4}
+          autoComplete="new-password"
+          placeholder="New password (min 4 chars)"
+          value={newPassword}
+          onChange={(e) => setNewPassword(e.target.value)}
+        />
+        <input
+          type="password"
+          required
+          minLength={4}
+          autoComplete="new-password"
+          placeholder="Confirm new password"
+          value={confirmPassword}
+          onChange={(e) => setConfirmPassword(e.target.value)}
+        />
+        {error && <p className="error-message" role="alert">{error}</p>}
+        {success && <p className="success-message" role="status">{success}</p>}
+        <div className="modal-actions">
+          <button type="button" className="ghost-button" onClick={onClose}>Close</button>
+          <button type="submit" className="primary-action" disabled={busy || !currentPassword || !newPassword || !confirmPassword}>
+            {busy ? "Saving…" : "Update password"}
+          </button>
+        </div>
+      </form>
+    </div>
+  );
+}
+
 export default function App() {
   const [session, setSession] = useState<Session | null>(readSession);
   const [page, setPage] = useState<"landing" | "login">("landing");
@@ -27,6 +123,7 @@ export default function App() {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [now, setNow] = useState(Date.now());
+  const [passwordModalMember, setPasswordModalMember] = useState<GroupMember | null>(null);
   const chat = useChatWebSocket(session?.group_id ?? "", session?.user_id ?? "", session?.access_token ?? "");
   useEffect(() => { const id = window.setInterval(() => setNow(Date.now()), 1000); return () => clearInterval(id); }, []);
   const isScorecard = window.location.pathname === "/scorecard";
@@ -49,9 +146,86 @@ export default function App() {
 
   if (isScorecard) return <main className="app-shell scorecard-page"><GroupPhotoBackdrop blurred />{session && unlocked ? <div className="glass-panel scorecard-content"><header className="app-header"><div><p className="eyebrow">THE UNFILTERED HOOMANS</p><h1>Scorecard</h1></div><span className="access-badge">{session.member.role === "owner" ? "Owner Access — Live Standings" : "Live Standings"}</span><a className="ghost-button" href="/">← Group chat</a></header><div className="content-grid"><Leaderboard scores={chat.scores} /><RulesModal /></div></div> : session ? <section className="glass-panel lock-card"><p className="eyebrow">SCORECARD LOCKED</p><h1>Standings reveal soon.</h1><p className="muted">Your group’s scorecard unlocks at</p><strong>{RESULTS_UNLOCK_DATE.toLocaleString(undefined, { dateStyle: "full", timeStyle: "short" })}</strong><div className="countdown">{timeParts.map((n, i) => <span key={i}>{String(n).padStart(2, "0")}{i < 3 ? " : " : ""}</span>)}</div><a className="ghost-button" href="/">Back to chat</a></section> : <AuthGate onLogin={(m) => { setSelected(m); setPage("login"); }} />}</main>;
 
-  if (session) return <main className="app-shell chat-page"><div className="chat-love-backdrop" aria-hidden="true" /><header className="glass-panel app-header"><div className="signed-member"><PhotoAvatar member={session.member} small /><div><p className="eyebrow">THE UNFILTERED HOOMANS {session.member.role === "owner" && <b className="owner-badge">OWNER</b>}</p></div></div><nav className="header-actions"><a className="ghost-button" href="/scorecard" target="_blank" rel="noopener noreferrer">Scorecard ↗</a><button className="ghost-button" onClick={lock}>Lock</button></nav></header><ChatRoom currentUserId={session.user_id} currentUsername={session.username} currentAvatar={session.member.avatar} messages={chat.messages} connectionState={chat.connectionState} serverError={chat.serverError} onSend={chat.sendEvent} typingNames={chat.typingNames} isOwner={session.member.role === "owner"} onTyping={chat.sendTyping} onClearHistory={chat.clearHistory} callParticipants={chat.callParticipants} sendSignal={chat.sendSignal} setCallSignalListener={chat.setCallSignalListener} /><div className="sr-only"><RulesModal /></div></main>;
+  if (session) return (
+    <main className="app-shell chat-page">
+      <div className="chat-love-backdrop" aria-hidden="true" />
+      <header className="glass-panel app-header">
+        <div className="signed-member">
+          <PhotoAvatar member={session.member} small />
+          <div><p className="eyebrow">THE UNFILTERED HOOMANS {session.member.role === "owner" && <b className="owner-badge">OWNER</b>}</p></div>
+        </div>
+        <nav className="header-actions">
+          <a className="ghost-button" href="/scorecard" target="_blank" rel="noopener noreferrer">Scorecard ↗</a>
+          <button className="ghost-button" type="button" onClick={() => setPasswordModalMember(session.member)}>Password</button>
+          <button className="ghost-button" type="button" onClick={lock}>Lock</button>
+        </nav>
+      </header>
+      <ChatRoom
+        currentUserId={session.user_id}
+        currentUsername={session.username}
+        currentAvatar={session.member.avatar}
+        messages={chat.messages}
+        connectionState={chat.connectionState}
+        serverError={chat.serverError}
+        onSend={chat.sendEvent}
+        typingNames={chat.typingNames}
+        isOwner={session.member.role === "owner"}
+        onTyping={chat.sendTyping}
+        onClearHistory={chat.clearHistory}
+        callParticipants={chat.callParticipants}
+        sendSignal={chat.sendSignal}
+        setCallSignalListener={chat.setCallSignalListener}
+        notificationPermission={chat.notificationPermission}
+        onRequestNotifications={chat.requestNotifications}
+      />
+      <div className="sr-only"><RulesModal /></div>
+      {passwordModalMember && <ChangePasswordModal member={passwordModalMember} onClose={() => setPasswordModalMember(null)} />}
+    </main>
+  );
 
-  return <main className="app-shell auth-page"><GroupPhotoBackdrop blurred={page === "login"} />{page === "landing" ? <section className="glass-panel hero-card"><h1>The unfiltered hoomans.</h1><button className="primary-action" onClick={() => setPage("login")}>Enter Your Avatar</button></section> : <section className="glass-panel login-card"><button className="back-link" onClick={() => { setSelected(null); setPage("landing"); }}>← Back</button><p className="eyebrow">PRIVATE GROUP</p><h1>Choose your avatar</h1>{selected ? <form onSubmit={login} className="selected-login"><PhotoAvatar member={selected} /><strong>{selected.name}</strong><div className="password-row"><input type={showPassword ? "text" : "password"} autoFocus autoComplete="current-password" placeholder="Password" value={password} onChange={(e) => setPassword(e.target.value)} /><button type="button" className="password-toggle" onClick={() => setShowPassword((value) => !value)} aria-label={showPassword ? "Hide password" : "Show password"}>{showPassword ? "Hide" : "Show"}</button><button className="primary-action" disabled={busy || !password} aria-label="Sign in">{busy ? "…" : "→"}</button></div>{error && <p className="error-message">{error}</p>}<button type="button" className="back-link" onClick={() => { setSelected(null); setPassword(""); setShowPassword(false); setError(""); }}>Back to all avatars</button></form> : <div className="member-grid">{members.map((m) => <button className="member-choice" key={m.id} onClick={() => { setSelected(m); setError(""); }}><PhotoAvatar member={m} /><span>{m.name}</span></button>)}</div>}</section>}</main>;
+  return (
+    <main className="app-shell auth-page">
+      <GroupPhotoBackdrop blurred={page === "login"} />
+      {page === "landing" ? (
+        <section className="glass-panel hero-card">
+          <h1>The unfiltered hoomans.</h1>
+          <button className="primary-action" onClick={() => setPage("login")}>Enter Your Avatar</button>
+        </section>
+      ) : (
+        <section className="glass-panel login-card">
+          <button className="back-link" onClick={() => { setSelected(null); setPage("landing"); }}>← Back</button>
+          <p className="eyebrow">PRIVATE GROUP</p>
+          <h1>Choose your avatar</h1>
+          {selected ? (
+            <form onSubmit={login} className="selected-login">
+              <PhotoAvatar member={selected} />
+              <strong>{selected.name}</strong>
+              <div className="password-row">
+                <input type={showPassword ? "text" : "password"} autoFocus autoComplete="current-password" placeholder="Password" value={password} onChange={(e) => setPassword(e.target.value)} />
+                <button type="button" className="password-toggle" onClick={() => setShowPassword((value) => !value)} aria-label={showPassword ? "Hide password" : "Show password"}>{showPassword ? "Hide" : "Show"}</button>
+                <button className="primary-action" disabled={busy || !password} aria-label="Sign in">{busy ? "…" : "→"}</button>
+              </div>
+              {error && <p className="error-message">{error}</p>}
+              <div className="login-sub-actions">
+                <button type="button" className="back-link" onClick={() => setPasswordModalMember(selected)}>Change password</button>
+                <button type="button" className="back-link" onClick={() => { setSelected(null); setPassword(""); setShowPassword(false); setError(""); }}>Back to all avatars</button>
+              </div>
+            </form>
+          ) : (
+            <div className="member-grid">
+              {members.map((m) => (
+                <button className="member-choice" key={m.id} onClick={() => { setSelected(m); setError(""); }}>
+                  <PhotoAvatar member={m} />
+                  <span>{m.name}</span>
+                </button>
+              ))}
+            </div>
+          )}
+        </section>
+      )}
+      {passwordModalMember && <ChangePasswordModal member={passwordModalMember} onClose={() => setPasswordModalMember(null)} />}
+    </main>
+  );
 }
 
 function AuthGate({ onLogin }: { onLogin: (member: GroupMember) => void }) { return <section className="glass-panel lock-card"><p className="eyebrow">PRIVATE GROUP</p><h1>Sign in to view your scorecard</h1><a className="ghost-button" href="/">Return to login</a></section>; }

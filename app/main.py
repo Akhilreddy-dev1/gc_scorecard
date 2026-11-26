@@ -28,7 +28,13 @@ def initialize_database(
 ) -> None:
     Base.metadata.create_all(bind=database_engine)
     inspector = inspect(database_engine)
-    if "chat_messages" in inspector.get_table_names():
+    table_names = set(inspector.get_table_names())
+    if "users" in table_names:
+        user_columns = {column["name"] for column in inspector.get_columns("users")}
+        if "password_hash" not in user_columns:
+            with database_engine.begin() as connection:
+                connection.execute(text("ALTER TABLE users ADD COLUMN password_hash VARCHAR(255)"))
+    if "chat_messages" in table_names:
         columns = {column["name"] for column in inspector.get_columns("chat_messages")}
         with database_engine.begin() as connection:
             if "target_message_id" not in columns:
@@ -116,12 +122,38 @@ def create_app(
                         continue
                     if event.event_type == "call_join":
                         mode = "video" if event.content == "video" else "audio"
+                        was_empty = len(active_calls[group_id]) == 0
                         active_calls[group_id][user_id_str] = {
                             "user_id": user_id_str,
                             "username": username,
                             "avatar": avatar,
                             "mode": mode,
                         }
+                        if was_empty:
+                            label = "video call" if mode == "video" else "voice call"
+                            call_text = f"{username} started a {label}"
+                            with session_factory() as db:
+                                call_msg = ChatMessage(
+                                    group_id=UUID(group_id),
+                                    user_id=event.user_id,
+                                    event_type="call_event",
+                                    content=call_text,
+                                )
+                                db.add(call_msg)
+                                db.commit()
+                                db.refresh(call_msg)
+                                call_msg_id = str(call_msg.id)
+                            await manager.broadcast(
+                                group_id,
+                                {
+                                    "type": "call_event",
+                                    "user_id": user_id_str,
+                                    "username": username,
+                                    "sent_at": datetime.now(timezone.utc).isoformat(),
+                                    "content": call_text,
+                                    "message_id": call_msg_id,
+                                },
+                            )
                         await manager.broadcast(
                             group_id,
                             {
@@ -132,7 +164,31 @@ def create_app(
                         )
                         continue
                     if event.event_type == "call_leave":
+                        had_user = user_id_str in active_calls[group_id]
                         active_calls[group_id].pop(user_id_str, None)
+                        if had_user and len(active_calls[group_id]) == 0:
+                            with session_factory() as db:
+                                end_msg = ChatMessage(
+                                    group_id=UUID(group_id),
+                                    user_id=event.user_id,
+                                    event_type="call_event",
+                                    content="Call ended",
+                                )
+                                db.add(end_msg)
+                                db.commit()
+                                db.refresh(end_msg)
+                                end_msg_id = str(end_msg.id)
+                            await manager.broadcast(
+                                group_id,
+                                {
+                                    "type": "call_event",
+                                    "user_id": user_id_str,
+                                    "username": username,
+                                    "sent_at": datetime.now(timezone.utc).isoformat(),
+                                    "content": "Call ended",
+                                    "message_id": end_msg_id,
+                                },
+                            )
                         await manager.broadcast(
                             group_id,
                             {

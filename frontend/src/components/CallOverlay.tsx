@@ -264,7 +264,10 @@ export function CallOverlay({
 
   const toggleCamera = () => {
     const videoTrack = localStreamRef.current?.getVideoTracks()[0];
-    if (!videoTrack) return;
+    if (!videoTrack) {
+      onStartOrJoin("video");
+      return;
+    }
     videoTrack.enabled = !videoTrack.enabled;
     setCamOff(!videoTrack.enabled);
   };
@@ -283,11 +286,16 @@ export function CallOverlay({
             <span>
               {callType === "video" ? "📹" : "📞"}{" "}
               <strong>{otherCallers.map((p) => p.username).join(", ")}</strong>{" "}
-              {otherCallers.length === 1 ? "is" : "are"} in a live {callType} call
+              {otherCallers.length === 1 ? "is" : "are"} in a live {callType === "video" ? "video" : "voice"} call
             </span>
-            <button type="button" className="call-join-btn" onClick={() => onStartOrJoin(callType)}>
-              Join
-            </button>
+            <div className="call-banner-actions">
+              <button type="button" className="call-join-btn" onClick={() => onStartOrJoin("audio")}>
+                Join Voice
+              </button>
+              <button type="button" className="call-join-btn video" onClick={() => onStartOrJoin("video")}>
+                Join Video
+              </button>
+            </div>
           </>
         )}
       </div>
@@ -326,17 +334,25 @@ export function CallOverlay({
         >
           {micMuted ? "🔇" : "🎙️"}
         </button>
-        {activeMode === "video" && (
-          <button
-            type="button"
-            className={`call-ctrl-btn${camOff ? " off" : ""}`}
-            onClick={toggleCamera}
-            aria-label={camOff ? "Turn camera on" : "Turn camera off"}
-            title={camOff ? "Camera on" : "Camera off"}
-          >
-            {camOff ? "🚫" : "📹"}
-          </button>
-        )}
+        <button
+          type="button"
+          className={`call-ctrl-btn${camOff ? " off" : ""}`}
+          onClick={toggleCamera}
+          aria-label={camOff ? "Turn camera on" : "Turn camera off"}
+          title={camOff ? "Turn camera on" : "Turn camera off"}
+        >
+          {camOff ? (
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="M16 16v1a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h2m5.66 0H14a2 2 0 0 1 2 2v3.34l1 1L23 7v10" />
+              <line x1="1" y1="1" x2="23" y2="23" />
+            </svg>
+          ) : (
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <polygon points="23 7 16 12 23 17 23 7" />
+              <rect x="1" y="5" width="15" height="14" rx="2" ry="2" />
+            </svg>
+          )}
+        </button>
         <button
           type="button"
           className="call-ctrl-btn hangup"

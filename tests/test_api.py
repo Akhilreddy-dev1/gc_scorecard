@@ -144,7 +144,7 @@ def test_websocket_event_updates_and_broadcasts_score():
                     }
                 )
                 reply_payload = websocket.receive_json()
-                # WebRTC call signaling
+                # WebRTC call signaling emits call_event in chat + call_state
                 websocket.send_json(
                     {
                         "type": "call_join",
@@ -152,6 +152,7 @@ def test_websocket_event_updates_and_broadcasts_score():
                         "content": "video",
                     }
                 )
+                call_event = websocket.receive_json()
                 call_state = websocket.receive_json()
             history_response = client.get(
                 f"/api/groups/{PRIVATE_GROUP_ID}/messages",
@@ -179,14 +180,50 @@ def test_websocket_event_updates_and_broadcasts_score():
     assert updated_reaction["content"] == "🔥"
     assert updated_reaction["updated"] is True
     assert reply_payload["reply_to_id"] == payload["message_id"]
+    assert call_event["type"] == "call_event"
+    assert call_event["content"] == "Akhil started a video call"
     assert call_state["type"] == "call_state"
     assert len(call_state["participants"]) == 1
     assert call_state["participants"][0]["mode"] == "video"
     assert history_response.status_code == 200
     history = history_response.json()
-    assert len(history) == 3
+    assert len(history) == 4
     reaction_entry = next(item for item in history if item["type"] == "reaction")
     assert reaction_entry["target_message_id"] == payload["message_id"]
     assert reaction_entry["content"] == "🔥"
     reply_entry = next(item for item in history if item["content"] == "Replying!")
     assert reply_entry["reply_to_id"] == payload["message_id"]
+    call_entry = next(item for item in history if item["type"] == "call_event")
+    assert call_entry["content"] == "Akhil started a video call"
+
+
+def test_change_password_requires_original_and_updates_login():
+    previous_secret = os.environ.get("AUTH_SECRET")
+    os.environ["AUTH_SECRET"] = "test-secret"
+    get_settings.cache_clear()
+    try:
+        app, _ = build_test_app()
+        with TestClient(app) as client:
+            bad = client.post(
+                "/api/auth/change-password",
+                json={"member_id": "varun", "current_password": "wrong", "new_password": "NewPass99"},
+            )
+            assert bad.status_code == 401
+
+            ok = client.post(
+                "/api/auth/change-password",
+                json={"member_id": "varun", "current_password": "Varun123", "new_password": "NewPass99"},
+            )
+            assert ok.status_code == 200
+
+            old_login = client.post("/api/auth/verify", json={"member_id": "varun", "password": "Varun123"})
+            assert old_login.status_code == 401
+
+            new_login = client.post("/api/auth/verify", json={"member_id": "varun", "password": "NewPass99"})
+            assert new_login.status_code == 200
+    finally:
+        if previous_secret is None:
+            os.environ.pop("AUTH_SECRET", None)
+        else:
+            os.environ["AUTH_SECRET"] = previous_secret
+        get_settings.cache_clear()
