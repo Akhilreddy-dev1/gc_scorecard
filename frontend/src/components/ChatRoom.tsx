@@ -1,23 +1,31 @@
-import { useEffect, useRef, useState } from "react";
+import { Fragment, useEffect, useRef, useState } from "react";
 import type { CallParticipant, CallSignalEvent, ChatBroadcast, ChatEventType } from "../hooks/useChatWebSocket";
 import { CallOverlay } from "./CallOverlay";
+import { MediaLightbox } from "./MediaLightbox";
+import { MessageBubble, previewText } from "./MessageBubble";
 
-const QUICK_REACTIONS = ["❤️", "😂", "😮", "😢", "😡", "👍"];
-const MORE_REACTIONS = [
-  "🔥", "😍", "🥰", "😭", "💀", "🙌", "👏", "💯",
-  "🎉", "✨", "🤩", "😎", "🥳", "🤯", "🥺", "🙏",
-  "🤝", "💪", "👀", "💅", "🫡", "🫶", "😈", "🤡",
-  "🫠", "🤭", "🫣", "😤", "💔", "❤️‍🔥", "💕", "👑",
-  "⭐", "⚡", "🍿", "🍕", "☕", "🏆", "👻", "💩",
+export type ChatTheme = "onyx" | "garnet" | "pine" | "turquoise";
+const THEMES: { id: ChatTheme; label: string }[] = [
+  { id: "onyx", label: "Onyx" },
+  { id: "garnet", label: "Garnet" },
+  { id: "pine", label: "Pine" },
+  { id: "turquoise", label: "Turquoise" },
 ];
 
 type ChatRoomProps = {
+  token: string;
+  theme: ChatTheme;
+  onChangeTheme: (theme: ChatTheme) => void;
   currentUserId: string;
   currentUsername: string;
   currentAvatar: string;
   messages: ChatBroadcast[];
   connectionState: string;
   serverError: string;
+  loadingHistory: boolean;
+  loadingOlder: boolean;
+  hasOlderMessages: boolean;
+  onLoadOlder: () => Promise<void>;
   onSend: (event: {
     type: ChatEventType;
     content?: string;
@@ -36,25 +44,42 @@ type ChatRoomProps = {
   onRequestNotifications: () => Promise<NotificationPermission | "unsupported">;
 };
 
-function savedChatTheme() {
-  try { return localStorage.getItem("gc-scorecard-chat-theme") ?? "onyx"; }
-  catch { return "onyx"; }
+function formatDateLabel(iso?: string): string | null {
+  if (!iso) return null;
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return null;
+  const now = new Date();
+  const todayKey = now.toDateString();
+  const yesterday = new Date(now);
+  yesterday.setDate(now.getDate() - 1);
+  if (d.toDateString() === todayKey) return "Today";
+  if (d.toDateString() === yesterday.toDateString()) return "Yesterday";
+  return d.toLocaleDateString(undefined, { month: "short", day: "numeric", year: d.getFullYear() !== now.getFullYear() ? "numeric" : undefined });
 }
 
-function previewText(message: ChatBroadcast): string {
-  if (message.media_url?.startsWith("data:image/")) return "📷 Photo";
-  if (message.media_url?.startsWith("data:video/")) return "🎥 Video";
-  const text = message.content ?? message.type;
-  return text.length > 72 ? `${text.slice(0, 72)}…` : text;
+function sameCluster(a?: ChatBroadcast, b?: ChatBroadcast): boolean {
+  if (!a || !b) return false;
+  if (a.type === "call_event" || b.type === "call_event") return false;
+  if (a.user_id !== b.user_id) return false;
+  if (!a.sent_at || !b.sent_at) return true;
+  const diff = Math.abs(new Date(b.sent_at).getTime() - new Date(a.sent_at).getTime());
+  return diff <= 2 * 60 * 1000;
 }
 
 export function ChatRoom({
+  token,
+  theme,
+  onChangeTheme,
   currentUserId,
   currentUsername,
   currentAvatar,
   messages,
   connectionState,
   serverError,
+  loadingHistory,
+  loadingOlder,
+  hasOlderMessages,
+  onLoadOlder,
   onSend,
   typingNames,
   isOwner,
@@ -75,16 +100,66 @@ export function ChatRoom({
   const [highlightedId, setHighlightedId] = useState<string | null>(null);
   const [swipeState, setSwipeState] = useState<{ id: string; dx: number } | null>(null);
   const [callMode, setCallMode] = useState<"audio" | "video" | null>(null);
+  const [unreadCount, setUnreadCount] = useState(0);
+  const [lightbox, setLightbox] = useState<{ src: string; alt: string } | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const listRef = useRef<HTMLDivElement>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
+  const isNearBottomRef = useRef(true);
+  const prevLatestKeyRef = useRef<string | null>(null);
   const lastTapRef = useRef<{ id: string; time: number } | null>(null);
   const touchStartRef = useRef<{ id: string; x: number; y: number } | null>(null);
 
+  const reactionsByMessage = new Map<string, Map<string, { users: string[]; includesMe: boolean }>>();
+  const myReactionByMessage = new Map<string, string>();
+  const messagesById = new Map<string, ChatBroadcast>();
+
+  for (const item of messages) {
+    if (item.message_id && item.type !== "reaction") {
+      messagesById.set(item.message_id, item);
+    }
+    if (item.type === "reaction" && item.target_message_id && item.content) {
+      let emojiMap = reactionsByMessage.get(item.target_message_id);
+      if (!emojiMap) {
+        emojiMap = new Map();
+        reactionsByMessage.set(item.target_message_id, emojiMap);
+      }
+      const entry = emojiMap.get(item.content) ?? { users: [], includesMe: false };
+      entry.users.push(item.username ?? item.user_id.slice(0, 8));
+      if (item.user_id === currentUserId) {
+        entry.includesMe = true;
+        myReactionByMessage.set(item.target_message_id, item.content);
+      }
+      emojiMap.set(item.content, entry);
+    }
+  }
+  const displayMessages = messages.filter(
+    (item) => !(item.type === "reaction" && item.target_message_id),
+  );
+
+  // Smart auto-scroll: only trigger when newest non-reaction message changes
+  const latestMsg = displayMessages[displayMessages.length - 1];
+  const latestKey = latestMsg ? (latestMsg.message_id ?? `${latestMsg.user_id}:${latestMsg.sent_at}`) : "";
+
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
-  }, [messages.length]);
+    if (!latestKey) {
+      prevLatestKeyRef.current = "";
+      return;
+    }
+    const wasInitial = prevLatestKeyRef.current === null || prevLatestKeyRef.current === "";
+    if (prevLatestKeyRef.current === latestKey) return;
+    prevLatestKeyRef.current = latestKey;
+
+    const sentByMe = latestMsg?.user_id === currentUserId;
+    if (wasInitial || sentByMe || isNearBottomRef.current) {
+      bottomRef.current?.scrollIntoView({ behavior: wasInitial ? "auto" : "smooth", block: "end" });
+      setUnreadCount(0);
+    } else {
+      setUnreadCount((count) => count + 1);
+    }
+  }, [latestKey, latestMsg?.user_id, currentUserId]);
 
   useEffect(() => {
     if (!openPickerFor) return;
@@ -97,6 +172,19 @@ export function ChatRoom({
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [openPickerFor]);
+
+  const scrollToBottom = () => {
+    bottomRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
+    setUnreadCount(0);
+  };
+
+  const handleListScroll = () => {
+    const el = listRef.current;
+    if (!el) return;
+    const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 120;
+    isNearBottomRef.current = nearBottom;
+    if (nearBottom && unreadCount > 0) setUnreadCount(0);
+  };
 
   const sendReaction = (messageId: string | undefined, emoji: string) => {
     if (!messageId) return;
@@ -158,46 +246,32 @@ export function ChatRoom({
     if (fileInputRef.current) fileInputRef.current.value = "";
   };
 
-  // Enforce one reaction per user per message in local lookup as well
-  const reactionsByMessage = new Map<string, Map<string, { users: string[]; includesMe: boolean }>>();
-  const myReactionByMessage = new Map<string, string>();
-  const messagesById = new Map<string, ChatBroadcast>();
-
-  for (const item of messages) {
-    if (item.message_id && item.type !== "reaction") {
-      messagesById.set(item.message_id, item);
-    }
-    if (item.type === "reaction" && item.target_message_id && item.content) {
-      let emojiMap = reactionsByMessage.get(item.target_message_id);
-      if (!emojiMap) {
-        emojiMap = new Map();
-        reactionsByMessage.set(item.target_message_id, emojiMap);
-      }
-      const entry = emojiMap.get(item.content) ?? { users: [], includesMe: false };
-      entry.users.push(item.username ?? item.user_id.slice(0, 8));
-      if (item.user_id === currentUserId) {
-        entry.includesMe = true;
-        myReactionByMessage.set(item.target_message_id, item.content);
-      }
-      emojiMap.set(item.content, entry);
-    }
-  }
-  const displayMessages = messages.filter(
-    (item) => !(item.type === "reaction" && item.target_message_id),
-  );
-
   return (
     <section className="glass-panel placeholder-panel" aria-labelledby="chat-room-title">
       <fieldset className="theme-options">
         <legend>Chat theme</legend>
-        <label><input type="radio" name="chat-theme" value="onyx" defaultChecked={savedChatTheme() === "onyx"} onChange={() => localStorage.setItem("gc-scorecard-chat-theme", "onyx")} /><span>Onyx</span></label>
-        <label><input type="radio" name="chat-theme" value="garnet" defaultChecked={savedChatTheme() === "garnet"} onChange={() => localStorage.setItem("gc-scorecard-chat-theme", "garnet")} /><span>Garnet</span></label>
-        <label><input type="radio" name="chat-theme" value="pine" defaultChecked={savedChatTheme() === "pine"} onChange={() => localStorage.setItem("gc-scorecard-chat-theme", "pine")} /><span>Pine</span></label>
-        <label><input type="radio" name="chat-theme" value="turquoise" defaultChecked={savedChatTheme() === "turquoise"} onChange={() => localStorage.setItem("gc-scorecard-chat-theme", "turquoise")} /><span>Turquoise</span></label>
+        {THEMES.map((item) => (
+          <label key={item.id}>
+            <input
+              type="radio"
+              name="chat-theme"
+              value={item.id}
+              checked={theme === item.id}
+              onChange={() => onChangeTheme(item.id)}
+            />
+            <span>{item.label}</span>
+          </label>
+        ))}
       </fieldset>
+
       <div className="section-heading">
-        <div>
+        <div className="heading-title-wrap">
           <h2 id="chat-room-title">Group chat</h2>
+          {connectionState !== "open" && (
+            <span className="reconnect-pill" role="status">
+              {connectionState === "connecting" ? "Connecting…" : "Reconnecting…"}
+            </span>
+          )}
         </div>
         <div className="chat-heading-actions">
           <button
@@ -243,6 +317,7 @@ export function ChatRoom({
       </div>
 
       <CallOverlay
+        token={token}
         currentUserId={currentUserId}
         currentUsername={currentUsername}
         currentAvatar={currentAvatar}
@@ -254,215 +329,190 @@ export function ChatRoom({
         setCallSignalListener={setCallSignalListener}
       />
 
-      {isOwner && <div className="owner-history-actions"><button className="ghost-button" type="button" onClick={async () => {
-        if (!window.confirm("Delete all group chat history for everyone? This cannot be undone.")) return;
-        setHistoryError("");
-        if (!await onClearHistory()) setHistoryError("Could not delete chat history. Please try again.");
-      }}>Delete chat history</button>{historyError && <span className="error-message" role="alert">{historyError}</span>}</div>}
+      {isOwner && (
+        <div className="owner-history-actions">
+          <button
+            className="ghost-button"
+            type="button"
+            onClick={async () => {
+              if (!window.confirm("Delete all group chat history for everyone? This cannot be undone.")) return;
+              setHistoryError("");
+              if (!(await onClearHistory())) setHistoryError("Could not delete chat history. Please try again.");
+            }}
+          >
+            Delete chat history
+          </button>
+          {historyError && <span className="error-message" role="alert">{historyError}</span>}
+        </div>
+      )}
 
-      <div className="message-list" aria-live="polite" onClick={() => { if (openPickerFor) { setOpenPickerFor(null); setShowMoreEmojis(false); } }}>
-        {displayMessages.map((message, index) => {
-          const msgId = message.message_id;
-          if (message.type === "call_event") {
-            const isVideo = message.content?.toLowerCase().includes("video");
-            return (
-              <div className="call-event-row" key={msgId ?? `call-${index}`}>
-                <span className="call-event-pill">
-                  <span>{isVideo ? "📹" : "📞"}</span>
-                  <span>{message.content}</span>
-                  {message.sent_at && <time>{new Date(message.sent_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</time>}
-                </span>
-              </div>
-            );
+      <div
+        ref={listRef}
+        className="message-list"
+        aria-live="polite"
+        onScroll={handleListScroll}
+        onClick={() => {
+          if (openPickerFor) {
+            setOpenPickerFor(null);
+            setShowMoreEmojis(false);
           }
-          const isOwn = message.user_id === currentUserId;
-          const msgReactions = msgId ? reactionsByMessage.get(msgId) : undefined;
-          const reactionEntries = msgReactions ? [...msgReactions.entries()] : [];
-          const myReaction = msgId ? myReactionByMessage.get(msgId) : undefined;
-          const pickerOpen = Boolean(msgId && openPickerFor === msgId);
-          const quotedMessage = message.reply_to_id ? messagesById.get(message.reply_to_id) : undefined;
-          const swipeDx = msgId && swipeState?.id === msgId ? swipeState.dx : 0;
-
-          return (
-            <div
-              id={msgId ? `msg-${msgId}` : undefined}
-              className={`message-row${isOwn ? " is-own" : ""}${msgId && highlightedId === msgId ? " is-highlighted" : ""}`}
-              key={msgId ?? `${message.user_id}-${index}`}
-              onTouchStart={(event) => {
-                if (!msgId || message.type === "reaction") return;
-                const touch = event.touches[0];
-                touchStartRef.current = { id: msgId, x: touch.clientX, y: touch.clientY };
-              }}
-              onTouchMove={(event) => {
-                const start = touchStartRef.current;
-                if (!start || start.id !== msgId) return;
-                const touch = event.touches[0];
-                const dx = touch.clientX - start.x;
-                const dy = Math.abs(touch.clientY - start.y);
-                if (dx > 10 && dy < 30) {
-                  setSwipeState({ id: msgId, dx: Math.min(dx, 68) });
-                }
-              }}
-              onTouchEnd={() => {
-                const start = touchStartRef.current;
-                touchStartRef.current = null;
-                if (swipeState && swipeState.id === msgId && swipeState.dx >= 44) {
-                  setSwipeState(null);
-                  selectReply(message);
-                  return;
-                }
-                setSwipeState(null);
-                // Double-tap for quick ❤️ reaction on touch devices
-                if (start && msgId && message.type !== "reaction") {
-                  const now = Date.now();
-                  if (lastTapRef.current && lastTapRef.current.id === msgId && now - lastTapRef.current.time < 300) {
-                    lastTapRef.current = null;
-                    sendReaction(msgId, "❤️");
-                  } else {
-                    lastTapRef.current = { id: msgId, time: now };
-                  }
-                }
-              }}
+        }}
+      >
+        {hasOlderMessages && (
+          <div className="load-older-row">
+            <button
+              type="button"
+              className="ghost-button load-older-btn"
+              disabled={loadingOlder}
+              onClick={() => { void onLoadOlder(); }}
             >
-              <div
-                className="bubble-wrapper"
-                style={swipeDx ? { transform: `translateX(${swipeDx}px)`, transition: "none" } : undefined}
-              >
-                {swipeDx > 16 && <span className="swipe-reply-hint" aria-hidden="true">↩</span>}
-                <article
-                  className={`chat-bubble${isOwn ? " own-bubble" : ""}`}
-                  onDoubleClick={() => { if (message.type !== "reaction") sendReaction(msgId, "❤️"); }}
-                  title={message.type !== "reaction" ? "Swipe right to reply · Double-tap to ❤️" : undefined}
-                >
-                  <div className="bubble-meta">
-                    <strong>{message.username ?? message.user_id.slice(0, 8)}</strong>
-                    {isOwner && message.sent_at && <time>{new Date(message.sent_at).toLocaleTimeString()}</time>}
-                  </div>
-                  {message.reply_to_id && (
-                    <button
-                      type="button"
-                      className="quoted-reply"
-                      onClick={(event) => {
-                        event.stopPropagation();
-                        if (message.reply_to_id) jumpToMessage(message.reply_to_id);
-                      }}
-                    >
-                      <span className="quoted-author">{quotedMessage?.username ?? "Original message"}</span>
-                      <span className="quoted-text">{quotedMessage ? previewText(quotedMessage) : "Message unavailable"}</span>
-                    </button>
-                  )}
-                  {message.media_url?.startsWith("data:image/") ? (
-                    <img className="shared-media" src={message.media_url} alt={message.content ?? "Shared image"} />
-                  ) : message.media_url?.startsWith("data:video/") ? (
-                    <video className="shared-media" src={message.media_url} controls aria-label={message.content ?? "Shared video"} />
-                  ) : (
-                    <p>{message.content ?? message.media_url ?? message.type}</p>
-                  )}
-                </article>
-                {message.type !== "reaction" && msgId && (
-                  <div className="bubble-actions">
-                    <button
-                      className="react-trigger"
-                      type="button"
-                      aria-label="Reply to message"
-                      title="Reply"
-                      onClick={(event) => {
-                        event.stopPropagation();
-                        selectReply(message);
-                      }}
-                    >
-                      ↩
-                    </button>
-                    <button
-                      className={`react-trigger${pickerOpen ? " open" : ""}`}
-                      type="button"
-                      aria-label="React to message"
-                      title="React"
-                      onClick={(event) => {
-                        event.stopPropagation();
-                        if (pickerOpen) {
-                          setOpenPickerFor(null);
-                          setShowMoreEmojis(false);
-                        } else {
-                          setOpenPickerFor(msgId);
-                          setShowMoreEmojis(false);
-                        }
-                      }}
-                    >
-                      ☺
-                    </button>
-                  </div>
-                )}
-                {pickerOpen && msgId && (
-                  <div className={`ig-reaction-popover${index < 2 ? " below" : ""}`} role="dialog" aria-label="Choose reaction" onClick={(event) => event.stopPropagation()}>
-                    <div className="ig-quick-bar">
-                      {QUICK_REACTIONS.map((emoji) => (
-                        <button
-                          key={emoji}
-                          type="button"
-                          className={`ig-emoji-btn${myReaction === emoji ? " selected" : ""}`}
-                          aria-label={`React with ${emoji}`}
-                          onClick={() => sendReaction(msgId, emoji)}
-                        >
-                          {emoji}
-                        </button>
-                      ))}
-                      <button
-                        type="button"
-                        className={`ig-emoji-btn ig-more-btn${showMoreEmojis ? " active" : ""}`}
-                        aria-label="More reactions"
-                        title="More emojis"
-                        onClick={() => setShowMoreEmojis((open) => !open)}
-                      >
-                        +
-                      </button>
+              {loadingOlder ? "Loading older messages…" : "↑ Load older messages"}
+            </button>
+          </div>
+        )}
+
+        {loadingHistory && displayMessages.length === 0 ? (
+          <div className="skeleton-list" aria-busy="true" aria-label="Loading chat history">
+            <div className="skeleton-bubble" />
+            <div className="skeleton-bubble wide" />
+            <div className="skeleton-bubble own" />
+            <div className="skeleton-bubble" />
+          </div>
+        ) : !loadingHistory && displayMessages.length === 0 ? (
+          <div className="empty-state chat-empty" role="status">
+            <p className="empty-title">The room is quiet</p>
+            <p className="muted">Drop a message, share a photo, or start a call to kick things off.</p>
+          </div>
+        ) : (
+          displayMessages.map((message, index) => {
+            const msgId = message.message_id;
+            const prev = displayMessages[index - 1];
+            const next = displayMessages[index + 1];
+            const dateLabel = formatDateLabel(message.sent_at);
+            const prevDateLabel = formatDateLabel(prev?.sent_at);
+            const showDateDivider = Boolean(dateLabel && dateLabel !== prevDateLabel);
+
+            if (message.type === "call_event") {
+              const isVideo = message.content?.toLowerCase().includes("video");
+              return (
+                <Fragment key={msgId ?? `call-${index}`}>
+                  {showDateDivider && (
+                    <div className="date-divider" role="separator">
+                      <span>{dateLabel}</span>
                     </div>
-                    {showMoreEmojis && (
-                      <div className="ig-more-grid" role="list">
-                        {MORE_REACTIONS.map((emoji) => (
-                          <button
-                            key={emoji}
-                            type="button"
-                            className={`ig-emoji-btn${myReaction === emoji ? " selected" : ""}`}
-                            aria-label={`React with ${emoji}`}
-                            onClick={() => sendReaction(msgId, emoji)}
-                          >
-                            {emoji}
-                          </button>
-                        ))}
-                      </div>
-                    )}
+                  )}
+                  <div className="call-event-row">
+                    <span className="call-event-pill">
+                      <span>{isVideo ? "📹" : "📞"}</span>
+                      <span>{message.content}</span>
+                      {message.sent_at && <time>{new Date(message.sent_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</time>}
+                    </span>
+                  </div>
+                </Fragment>
+              );
+            }
+
+            const isOwn = message.user_id === currentUserId;
+            const isFirstInCluster = showDateDivider || !sameCluster(prev, message);
+            const isLastInCluster = !sameCluster(message, next);
+            const msgReactions = msgId ? reactionsByMessage.get(msgId) : undefined;
+            const reactionEntries = msgReactions ? [...msgReactions.entries()] : [];
+            const myReaction = msgId ? myReactionByMessage.get(msgId) : undefined;
+            const pickerOpen = Boolean(msgId && openPickerFor === msgId);
+            const quotedMessage = message.reply_to_id ? messagesById.get(message.reply_to_id) : undefined;
+            const swipeDx = msgId && swipeState?.id === msgId ? swipeState.dx : 0;
+
+            return (
+              <Fragment key={msgId ?? `${message.user_id}-${index}`}>
+                {showDateDivider && (
+                  <div className="date-divider" role="separator">
+                    <span>{dateLabel}</span>
                   </div>
                 )}
-              </div>
-              {reactionEntries.length > 0 && (
-                <div className="reaction-pills" aria-label="Message reactions">
-                  {reactionEntries.map(([emoji, info]) => (
-                    <button
-                      key={emoji}
-                      type="button"
-                      className={`reaction-pill${info.includesMe ? " is-mine" : ""}`}
-                      title={info.users.join(", ")}
-                      aria-label={`${emoji} ${info.users.length} (${info.users.join(", ")})`}
-                      onClick={(event) => {
-                        event.stopPropagation();
-                        sendReaction(msgId, emoji);
-                      }}
-                    >
-                      <span>{emoji}</span>
-                      {info.users.length > 1 && <span className="reaction-count">{info.users.length}</span>}
-                    </button>
-                  ))}
-                </div>
-              )}
-            </div>
-          );
-        })}
+                <MessageBubble
+                  message={message}
+                  index={index}
+                  isOwn={isOwn}
+                  isFirstInCluster={isFirstInCluster}
+                  isLastInCluster={isLastInCluster}
+                  isHighlighted={Boolean(msgId && highlightedId === msgId)}
+                  quotedMessage={quotedMessage}
+                  reactionEntries={reactionEntries}
+                  myReaction={myReaction}
+                  pickerOpen={pickerOpen}
+                  showMoreEmojis={showMoreEmojis}
+                  swipeDx={swipeDx}
+                  onTogglePicker={() => {
+                    if (!msgId) return;
+                    if (pickerOpen) {
+                      setOpenPickerFor(null);
+                      setShowMoreEmojis(false);
+                    } else {
+                      setOpenPickerFor(msgId);
+                      setShowMoreEmojis(false);
+                    }
+                  }}
+                  onToggleMoreEmojis={() => setShowMoreEmojis((open) => !open)}
+                  onSendReaction={(emoji) => sendReaction(msgId, emoji)}
+                  onSelectReply={() => selectReply(message)}
+                  onJumpToMessage={jumpToMessage}
+                  onOpenImage={(src, alt) => setLightbox({ src, alt })}
+                  onTouchStart={(event) => {
+                    if (!msgId || message.type === "reaction") return;
+                    const touch = event.touches[0];
+                    touchStartRef.current = { id: msgId, x: touch.clientX, y: touch.clientY };
+                  }}
+                  onTouchMove={(event) => {
+                    const start = touchStartRef.current;
+                    if (!start || start.id !== msgId) return;
+                    const touch = event.touches[0];
+                    const dx = touch.clientX - start.x;
+                    const dy = Math.abs(touch.clientY - start.y);
+                    if (dx > 10 && dy < 30) {
+                      setSwipeState({ id: msgId, dx: Math.min(dx, 68) });
+                    }
+                  }}
+                  onTouchEnd={() => {
+                    const start = touchStartRef.current;
+                    touchStartRef.current = null;
+                    if (swipeState && swipeState.id === msgId && swipeState.dx >= 44) {
+                      setSwipeState(null);
+                      selectReply(message);
+                      return;
+                    }
+                    setSwipeState(null);
+                    if (start && msgId && message.type !== "reaction") {
+                      const now = Date.now();
+                      if (lastTapRef.current && lastTapRef.current.id === msgId && now - lastTapRef.current.time < 300) {
+                        lastTapRef.current = null;
+                        sendReaction(msgId, "❤️");
+                      } else {
+                        lastTapRef.current = { id: msgId, time: now };
+                      }
+                    }
+                  }}
+                />
+              </Fragment>
+            );
+          })
+        )}
         <div ref={bottomRef} aria-hidden="true" />
       </div>
 
+      {unreadCount > 0 && (
+        <div className="unread-pill-wrap">
+          <button type="button" className="unread-pill" onClick={scrollToBottom}>
+            ↓ {unreadCount} new {unreadCount === 1 ? "message" : "messages"}
+          </button>
+        </div>
+      )}
+
       {serverError && <p className="error-message" role="alert">{serverError}</p>}
-      {isOwner && typingNames.length > 0 && <div className="typing-pill">{typingNames.join(", ")} {typingNames.length === 1 ? "is" : "are"} typing...</div>}
+      {typingNames.length > 0 && (
+        <div className="typing-pill" role="status">
+          {typingNames.join(", ")} {typingNames.length === 1 ? "is" : "are"} typing…
+        </div>
+      )}
 
       {replyTo && (
         <div className="reply-bar" role="status">
@@ -490,7 +540,9 @@ export function ChatRoom({
           onChange={(event) => { setText(event.target.value); onTyping(Boolean(event.target.value)); }}
           placeholder={replyTo ? `Reply to ${replyTo.username ?? "message"}…` : "Write a message…"}
         />
-        <button className="send-button" type="submit" disabled={connectionState !== "open"} aria-label="Send message" title="Send message"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21.5 2.5 14.8 21a1 1 0 0 1-1.9.05l-3.4-7.3-7.3-3.4a1 1 0 0 1 .05-1.9l18.5-6.7a.6.6 0 0 1 .75.75ZM9.5 13.5l4.2 1.95 3.8-10.45L7.05 8.8 9 13l6-5.5-5.5 6Z" /></svg></button>
+        <button className="send-button" type="submit" disabled={connectionState !== "open"} aria-label="Send message" title="Send message">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21.5 2.5 14.8 21a1 1 0 0 1-1.9.05l-3.4-7.3-7.3-3.4a1 1 0 0 1 .05-1.9l18.5-6.7a.6.6 0 0 1 .75.75ZM9.5 13.5l4.2 1.95 3.8-10.45L7.05 8.8 9 13l6-5.5-5.5 6Z" /></svg>
+        </button>
         <input
           ref={fileInputRef}
           className="sr-only"
@@ -504,6 +556,14 @@ export function ChatRoom({
       </form>
       {uploadError && <p className="error-message" role="alert">{uploadError}</p>}
       <p className="muted media-note">Images and videos up to 2 MB are shared with the room.</p>
+
+      {lightbox && (
+        <MediaLightbox
+          src={lightbox.src}
+          alt={lightbox.alt}
+          onClose={() => setLightbox(null)}
+        />
+      )}
     </section>
   );
 }

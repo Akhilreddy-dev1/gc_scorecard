@@ -18,7 +18,7 @@ from app.models import ChatMessage
 from app.routers.groups import router as groups_router, ROSTER, PRIVATE_GROUP_ID, verify_auth_token
 from app.routers.scoring_rules import router as scoring_rules_router
 from app.seed import seed_scoring_rules
-from app.websocket_events import ChatEvent, record_event
+from app.websocket_events import ChatEvent, record_event, revoke_event
 from app.websocket_manager import manager
 
 
@@ -93,8 +93,54 @@ def create_app(
             )
         return {"status": "ok"}
 
-    active_calls: dict[str, dict[str, dict[str, str]]] = defaultdict(dict)
+    # Per-socket call & typing state (prevents multi-tab collisions)
+    active_call_sockets: dict[str, dict[WebSocket, dict[str, str]]] = defaultdict(dict)
+    typing_sockets: dict[str, dict[WebSocket, str]] = defaultdict(dict)
     last_call_join_at: dict[str, float] = {}
+
+    def unique_call_participants(room_id: str) -> list[dict[str, str]]:
+        by_user: dict[str, dict[str, str]] = {}
+        for info in active_call_sockets.get(room_id, {}).values():
+            by_user[info["user_id"]] = info
+        return list(by_user.values())
+
+    async def remove_call_socket(room_id: str, ws: WebSocket, user_uuid: UUID, user_id_str: str, username: str) -> None:
+        removed = active_call_sockets[room_id].pop(ws, None)
+        if removed is None:
+            return
+        remaining = unique_call_participants(room_id)
+        if len(remaining) == 0:
+            active_call_sockets.pop(room_id, None)
+            with session_factory() as db:
+                end_msg = ChatMessage(
+                    group_id=UUID(room_id),
+                    user_id=user_uuid,
+                    event_type="call_event",
+                    content="Call ended",
+                )
+                db.add(end_msg)
+                db.commit()
+                db.refresh(end_msg)
+                end_msg_id = str(end_msg.id)
+            await manager.broadcast(
+                room_id,
+                {
+                    "type": "call_event",
+                    "user_id": user_id_str,
+                    "username": username,
+                    "sent_at": datetime.now(timezone.utc).isoformat(),
+                    "content": "Call ended",
+                    "message_id": end_msg_id,
+                },
+            )
+        await manager.broadcast(
+            room_id,
+            {
+                "type": "call_state",
+                "participants": remaining,
+                "left_user_id": user_id_str,
+            },
+        )
 
     @app.websocket("/ws/groups/{group_id}")
     async def group_chat(websocket: WebSocket, group_id: str) -> None:
@@ -104,27 +150,35 @@ def create_app(
             return
         member_id = auth["member_id"]
         user_id_str = auth["user_id"]
+        user_uuid = UUID(user_id_str)
         username, _, avatar = ROSTER[member_id]
-        await manager.connect(group_id, websocket)
-        if active_calls.get(group_id):
+        await manager.connect(group_id, websocket, user_id=user_id_str)
+        current_participants = unique_call_participants(group_id)
+        if current_participants:
             await websocket.send_json({
                 "type": "call_state",
-                "participants": list(active_calls[group_id].values()),
+                "participants": current_participants,
             })
         try:
             while True:
                 try:
                     event = ChatEvent.model_validate(await websocket.receive_json())
-                    if event.user_id != UUID(user_id_str):
+                    if event.user_id != user_uuid:
                         await websocket.send_json({"error": "Session identity mismatch"})
                         continue
                     if event.event_type in {"typing_start", "typing_stop"}:
-                        await manager.broadcast(group_id, {"type": event.event_type, "username": username})
+                        if event.event_type == "typing_start":
+                            typing_sockets[group_id][websocket] = username
+                            await manager.broadcast(group_id, {"type": "typing_start", "username": username})
+                        else:
+                            typing_sockets[group_id].pop(websocket, None)
+                            if username not in typing_sockets[group_id].values():
+                                await manager.broadcast(group_id, {"type": "typing_stop", "username": username})
                         continue
                     if event.event_type == "call_join":
                         mode = "video" if event.content == "video" else "audio"
-                        was_empty = len(active_calls[group_id]) == 0
-                        active_calls[group_id][user_id_str] = {
+                        was_empty = len(unique_call_participants(group_id)) == 0
+                        active_call_sockets[group_id][websocket] = {
                             "user_id": user_id_str,
                             "username": username,
                             "avatar": avatar,
@@ -138,7 +192,7 @@ def create_app(
                             with session_factory() as db:
                                 call_msg = ChatMessage(
                                     group_id=UUID(group_id),
-                                    user_id=event.user_id,
+                                    user_id=user_uuid,
                                     event_type="call_event",
                                     content=call_text,
                                 )
@@ -161,57 +215,27 @@ def create_app(
                             group_id,
                             {
                                 "type": "call_state",
-                                "participants": list(active_calls[group_id].values()),
+                                "participants": unique_call_participants(group_id),
                                 "joined_user_id": user_id_str,
                             },
                         )
                         continue
                     if event.event_type == "call_leave":
-                        had_user = user_id_str in active_calls[group_id]
-                        active_calls[group_id].pop(user_id_str, None)
-                        if had_user and len(active_calls[group_id]) == 0:
-                            with session_factory() as db:
-                                end_msg = ChatMessage(
-                                    group_id=UUID(group_id),
-                                    user_id=event.user_id,
-                                    event_type="call_event",
-                                    content="Call ended",
-                                )
-                                db.add(end_msg)
-                                db.commit()
-                                db.refresh(end_msg)
-                                end_msg_id = str(end_msg.id)
-                            await manager.broadcast(
-                                group_id,
-                                {
-                                    "type": "call_event",
-                                    "user_id": user_id_str,
-                                    "username": username,
-                                    "sent_at": datetime.now(timezone.utc).isoformat(),
-                                    "content": "Call ended",
-                                    "message_id": end_msg_id,
-                                },
-                            )
-                        await manager.broadcast(
-                            group_id,
-                            {
-                                "type": "call_state",
-                                "participants": list(active_calls[group_id].values()),
-                                "left_user_id": user_id_str,
-                            },
-                        )
+                        await remove_call_socket(group_id, websocket, user_uuid, user_id_str, username)
                         continue
                     if event.event_type in {"call_offer", "call_answer", "call_ice"}:
-                        await manager.broadcast(
-                            group_id,
-                            {
-                                "type": event.event_type,
-                                "from_user_id": user_id_str,
-                                "from_username": username,
-                                "to_user_id": event.to_user_id,
-                                "signal": event.signal,
-                            },
-                        )
+                        if event.to_user_id:
+                            await manager.send_to_user(
+                                group_id,
+                                event.to_user_id,
+                                {
+                                    "type": event.event_type,
+                                    "from_user_id": user_id_str,
+                                    "from_username": username,
+                                    "to_user_id": event.to_user_id,
+                                    "signal": event.signal,
+                                },
+                            )
                         continue
 
                     target_message_id = event.message_id if event.event_type == "reaction" else None
@@ -229,7 +253,10 @@ def create_app(
                                 reaction_id = str(existing_reaction.id)
                                 if existing_reaction.content == event.content:
                                     db.delete(existing_reaction)
-                                    db.commit()
+                                    db.flush()
+                                    total_points, live_scores = revoke_event(
+                                        db, UUID(group_id), event.user_id, "reaction"
+                                    )
                                     await manager.broadcast(
                                         group_id,
                                         {
@@ -239,6 +266,8 @@ def create_app(
                                             "message_id": reaction_id,
                                             "target_message_id": target_message_id,
                                             "content": event.content,
+                                            "total_points": total_points,
+                                            "live_scores": live_scores,
                                         },
                                     )
                                 else:
@@ -295,16 +324,10 @@ def create_app(
                 except (ValueError, ValidationError) as error:
                     await websocket.send_json({"error": str(error)})
         except WebSocketDisconnect:
-            if user_id_str in active_calls.get(group_id, {}):
-                active_calls[group_id].pop(user_id_str, None)
-                await manager.broadcast(
-                    group_id,
-                    {
-                        "type": "call_state",
-                        "participants": list(active_calls[group_id].values()),
-                        "left_user_id": user_id_str,
-                    },
-                )
+            was_typing_user = typing_sockets[group_id].pop(websocket, None)
+            if was_typing_user and was_typing_user not in typing_sockets[group_id].values():
+                await manager.broadcast(group_id, {"type": "typing_stop", "username": was_typing_user})
+            await remove_call_socket(group_id, websocket, user_uuid, user_id_str, username)
             await manager.disconnect(group_id, websocket)
 
     return app

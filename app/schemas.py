@@ -24,3 +24,14 @@ class SessionResponse(BaseModel):
     username: str
     group_id: UUID
     group_name: str
+
+
+class LoginRequest(BaseModel):
+    member_id: str = Field(min_length=1, max_length=32)
+    password: str = Field(min_length=1, max_length=128)
+
+
+class ChangePasswordRequest(BaseModel):
+    member_id: str = Field(min_length=1, max_length=32)
+    current_password: str = Field(min_length=1, max_length=128)
+    new_password: str = Field(min_length=4, max_length=128)

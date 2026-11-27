@@ -38,6 +38,16 @@ export type CallSignalEvent = {
 };
 type ConnectionState = "connecting" | "open" | "closed" | "error";
 
+const PAGE_LIMIT = 60;
+
+function mergeSortedMessages(existing: ChatBroadcast[], incoming: ChatBroadcast[]): ChatBroadcast[] {
+  const all = new Map<string, ChatBroadcast>();
+  [...incoming, ...existing].forEach((item) => {
+    all.set(item.message_id ?? `${item.user_id}:${item.sent_at}:${item.type}`, item);
+  });
+  return [...all.values()].sort((a, b) => (a.sent_at ?? "").localeCompare(b.sent_at ?? ""));
+}
+
 function playChime(isCall: boolean) {
   try {
     const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
@@ -90,6 +100,9 @@ export function useChatWebSocket(groupId: string, userId: string, token = "") {
   const [connectionState, setConnectionState] = useState<ConnectionState>("closed");
   const [typingNames, setTypingNames] = useState<string[]>([]);
   const [callParticipants, setCallParticipants] = useState<CallParticipant[]>([]);
+  const [loadingHistory, setLoadingHistory] = useState(false);
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  const [hasOlderMessages, setHasOlderMessages] = useState(false);
   const [notificationPermission, setNotificationPermission] = useState<NotificationPermission | "unsupported">(() =>
     typeof Notification === "undefined" ? "unsupported" : Notification.permission,
   );
@@ -136,7 +149,11 @@ export function useChatWebSocket(groupId: string, userId: string, token = "") {
           };
           if (event.error) { setServerError(event.error); return; }
           setServerError("");
-          if (event.type === "history_cleared") { setMessages([]); return; }
+          if (event.type === "history_cleared") {
+            setMessages([]);
+            setHasOlderMessages(false);
+            return;
+          }
           if (event.type === "call_state") {
             setCallParticipants(event.participants ?? []);
             signalListenerRef.current?.(event as CallSignalEvent);
@@ -154,6 +171,7 @@ export function useChatWebSocket(groupId: string, userId: string, token = "") {
             setMessages((current) => current.filter(
               (item) => !(item.type === "reaction" && item.user_id === event.user_id && item.target_message_id === event.target_message_id),
             ));
+            if (event.live_scores) setScores(event.live_scores);
             return;
           }
           const broadcast = event as ChatBroadcast;
@@ -193,14 +211,19 @@ export function useChatWebSocket(groupId: string, userId: string, token = "") {
       .then((initialScores) => { if (active) setScores(initialScores); })
       .catch(() => { if (active) setScores([]); });
 
-    fetch(`${apiBaseUrl}/api/groups/${groupId}/messages`, { headers: { Authorization: `Bearer ${token}` } })
-      .then((response) => response.ok ? response.json() as Promise<ChatBroadcast[]> : [])
-      .then((history) => { if (active) setMessages((current) => {
-        const all = new Map<string, ChatBroadcast>();
-        [...history, ...current].forEach((item) => all.set(item.message_id ?? `${item.user_id}:${item.sent_at}`, item));
-        return [...all.values()].sort((a, b) => (a.sent_at ?? "").localeCompare(b.sent_at ?? ""));
-      }); })
-      .catch(() => { if (active) setServerError("Could not load saved chat history."); });
+    setLoadingHistory(true);
+    fetch(`${apiBaseUrl}/api/groups/${groupId}/messages?limit=${PAGE_LIMIT}`, {
+      headers: { Authorization: `Bearer ${token}` },
+    })
+      .then((response) => (response.ok ? (response.json() as Promise<ChatBroadcast[]>) : []))
+      .then((history) => {
+        if (!active) return;
+        const nonReactions = history.filter((item) => item.type !== "reaction").length;
+        setHasOlderMessages(nonReactions >= PAGE_LIMIT);
+        setMessages((current) => mergeSortedMessages(current, history));
+      })
+      .catch(() => { if (active) setServerError("Could not load saved chat history."); })
+      .finally(() => { if (active) setLoadingHistory(false); });
 
     connect();
     return () => {
@@ -210,6 +233,29 @@ export function useChatWebSocket(groupId: string, userId: string, token = "") {
       socketRef.current = null;
     };
   }, [groupId, userId, token]);
+
+  const loadOlderMessages = useCallback(async () => {
+    if (!groupId || loadingOlder || !hasOlderMessages) return;
+    const oldestNonReaction = messages.find((m) => m.type !== "reaction" && m.sent_at);
+    if (!oldestNonReaction?.sent_at) {
+      setHasOlderMessages(false);
+      return;
+    }
+    setLoadingOlder(true);
+    try {
+      const url = `${apiBaseUrl}/api/groups/${groupId}/messages?limit=${PAGE_LIMIT}&before=${encodeURIComponent(oldestNonReaction.sent_at)}`;
+      const response = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
+      if (!response.ok) return;
+      const older = (await response.json()) as ChatBroadcast[];
+      const nonReactions = older.filter((item) => item.type !== "reaction").length;
+      setHasOlderMessages(nonReactions >= PAGE_LIMIT);
+      if (older.length > 0) {
+        setMessages((current) => mergeSortedMessages(current, older));
+      }
+    } finally {
+      setLoadingOlder(false);
+    }
+  }, [groupId, hasOlderMessages, loadingOlder, messages, token]);
 
   const sendEvent = useCallback((event: Omit<ChatEvent, "user_id">) => {
     if (socketRef.current?.readyState !== WebSocket.OPEN) return false;
@@ -238,6 +284,7 @@ export function useChatWebSocket(groupId: string, userId: string, token = "") {
     }).catch(() => null);
     if (!response?.ok) return false;
     setMessages([]);
+    setHasOlderMessages(false);
     return true;
   }, [groupId, token]);
 
@@ -256,6 +303,10 @@ export function useChatWebSocket(groupId: string, userId: string, token = "") {
     scores,
     serverError,
     connectionState,
+    loadingHistory,
+    loadingOlder,
+    hasOlderMessages,
+    loadOlderMessages,
     sendEvent,
     sendTyping,
     typingNames,

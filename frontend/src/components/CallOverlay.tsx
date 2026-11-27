@@ -18,6 +18,7 @@ type RemotePeer = {
 };
 
 type CallOverlayProps = {
+  token: string;
   currentUserId: string;
   currentUsername: string;
   currentAvatar: string;
@@ -108,6 +109,7 @@ function MediaTile({
 }
 
 export function CallOverlay({
+  token,
   currentUserId,
   currentUsername,
   currentAvatar,
@@ -125,13 +127,16 @@ export function CallOverlay({
   const iceServersRef = useRef<RTCIceServer[]>(DEFAULT_ICE_SERVERS);
 
   useEffect(() => {
-    fetch(`${apiBaseUrl}/api/rtc/ice-servers`)
+    if (!token) return;
+    fetch(`${apiBaseUrl}/api/rtc/ice-servers`, {
+      headers: { Authorization: `Bearer ${token}` },
+    })
       .then((r) => (r.ok ? (r.json() as Promise<RTCIceServer[]>) : DEFAULT_ICE_SERVERS))
       .then((servers) => {
         if (Array.isArray(servers) && servers.length > 0) iceServersRef.current = servers;
       })
       .catch(() => {});
-  }, []);
+  }, [token]);
 
   const onLeaveRef = useRef(onLeave);
   const sendSignalRef = useRef(sendSignal);

@@ -3,18 +3,20 @@ import hashlib
 import hmac
 import json
 import secrets
+import time
 import urllib.request
+from collections import defaultdict, deque
 from datetime import datetime, timezone
 from uuid import UUID, uuid5, NAMESPACE_URL
 from itsdangerous import URLSafeTimedSerializer, BadSignature
 
-from fastapi import APIRouter, Depends, Header, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
 from app.database import get_db
 from app.models import ChatMessage, Group, GroupMember, User, UserScore
-from app.schemas import SessionRequest, SessionResponse
+from app.schemas import ChangePasswordRequest, LoginRequest, SessionRequest, SessionResponse
 from app.config import get_settings
 
 router = APIRouter(prefix="/api", tags=["groups"])
@@ -22,7 +24,7 @@ PRIVATE_GROUP_ID = uuid5(NAMESPACE_URL, "UNFILTERED_HOOMANS_MAIN")
 ROSTER = {
     "akhil": ("Akhil", "owner", "/avatars/akhil.jpg"), "varun": ("Varun", "member", "/avatars/varun.jpg"),
     "yaswanth": ("Yaswanth", "member", "/avatars/yaswanth.jpg"), "binduja": ("Binduja", "member", "/avatars/binduja.jpg"),
-    "haasini": ("Haasini", "member", "/avatars/haasini-shreeraj.jpg"), "shreeraj": ("Shreeraj", "member", "/avatars/haasini-shreeraj.jpg"),
+    "haasini": ("Haasini", "member", "/avatars/haasini.jpg"), "shreeraj": ("Shreeraj", "member", "/avatars/shreeraj.jpg"),
     "swejith": ("Swejith", "member", "/avatars/swejith.jpg"), "hasini": ("Hasini", "member", "/avatars/hasini.jpg"),
     "harini": ("Harini", "member", "/avatars/harini.jpg"), "vaagdevi": ("Vaagdevi", "member", "/avatars/vaagdevi.jpg"),
     "avinash": ("Avinash", "member", "/avatars/avinash.jpg"), "dheeraj": ("Dheeraj", "member", "/avatars/dheeraj.jpg"),
@@ -42,17 +44,43 @@ PASSWORDS = {
     "dheeraj": "Dheeraj218",
 }
 
+RATE_LIMIT_WINDOW_SECONDS = 15 * 60
+RATE_LIMIT_MAX_FAILURES = 10
+_failed_auth_attempts: dict[str, deque[float]] = defaultdict(deque)
+
+
+def _check_auth_rate_limit(bucket_key: str) -> None:
+    now = time.monotonic()
+    attempts = _failed_auth_attempts[bucket_key]
+    while attempts and now - attempts[0] > RATE_LIMIT_WINDOW_SECONDS:
+        attempts.popleft()
+    if len(attempts) >= RATE_LIMIT_MAX_FAILURES:
+        raise HTTPException(status_code=429, detail="Too many failed attempts. Please wait a few minutes and try again.")
+
+
+def _record_auth_failure(bucket_key: str) -> None:
+    _failed_auth_attempts[bucket_key].append(time.monotonic())
+
+
+def _clear_auth_failures(bucket_key: str) -> None:
+    _failed_auth_attempts.pop(bucket_key, None)
+
+
 def issue_auth_token(user_id: UUID, member_id: str) -> str:
     secret = get_settings().auth_secret
     if not secret:
         raise HTTPException(status_code=503, detail="Backend AUTH_SECRET is not configured")
     return URLSafeTimedSerializer(secret, salt="scorecard-session").dumps({"user_id": str(user_id), "member_id": member_id})
 
+
 def verify_auth_token(token: str) -> dict | None:
     secret = get_settings().auth_secret
-    if not secret: return None
-    try: return URLSafeTimedSerializer(secret, salt="scorecard-session").loads(token, max_age=60 * 60 * 24 * 30)
-    except BadSignature: return None
+    if not secret:
+        return None
+    try:
+        return URLSafeTimedSerializer(secret, salt="scorecard-session").loads(token, max_age=60 * 60 * 24 * 30)
+    except BadSignature:
+        return None
 
 
 def require_group_session(group_id: UUID, authorization: str | None) -> dict:
@@ -64,7 +92,12 @@ def require_group_session(group_id: UUID, authorization: str | None) -> dict:
 
 
 @router.get("/rtc/ice-servers")
-def get_ice_servers() -> list[dict]:
+def get_ice_servers(authorization: str | None = Header(default=None)) -> list[dict]:
+    token = authorization.removeprefix("Bearer ") if authorization else ""
+    auth = verify_auth_token(token)
+    if not auth or auth.get("member_id") not in ROSTER:
+        raise HTTPException(status_code=401, detail="Sign in to retrieve call servers")
+
     defaults: list[dict] = [
         {"urls": "stun:stun.l.google.com:19302"},
         {"urls": "stun:stun1.l.google.com:19302"},
@@ -101,19 +134,65 @@ def get_ice_servers() -> list[dict]:
 
 
 @router.get("/groups/{group_id}/messages")
-def get_chat_history(group_id: UUID, authorization: str | None = Header(default=None), db: Session = Depends(get_db)) -> list[dict]:
+def get_chat_history(
+    group_id: UUID,
+    limit: int = Query(default=60, ge=1, le=200),
+    before: str | None = Query(default=None),
+    authorization: str | None = Header(default=None),
+    db: Session = Depends(get_db),
+) -> list[dict]:
     require_group_session(group_id, authorization)
-    rows = db.execute(
+
+    base_query = (
         select(ChatMessage, User.username)
         .join(User, User.id == ChatMessage.user_id)
-        .where(ChatMessage.group_id == group_id)
-        .order_by(ChatMessage.created_at, ChatMessage.id)
+        .where(ChatMessage.group_id == group_id, ChatMessage.event_type != "reaction")
     )
-    return [{"type": message.event_type, "user_id": str(message.user_id), "username": username,
-             "message_id": str(message.id), "target_message_id": message.target_message_id,
-             "reply_to_id": message.reply_to_id,
-             "content": message.content, "media_url": message.media_url,
-             "sent_at": message.created_at.isoformat()} for message, username in rows]
+    if before:
+        try:
+            cutoff = datetime.fromisoformat(before.replace("Z", "+00:00"))
+            base_query = base_query.where(ChatMessage.created_at < cutoff)
+        except ValueError:
+            raise HTTPException(status_code=422, detail="Invalid 'before' timestamp cursor")
+
+    recent_rows = list(
+        db.execute(
+            base_query.order_by(ChatMessage.created_at.desc(), ChatMessage.id.desc()).limit(limit)
+        ).all()
+    )
+    recent_rows.reverse()
+
+    message_ids = [str(msg.id) for msg, _ in recent_rows]
+    reaction_rows: list[tuple[ChatMessage, str]] = []
+    if message_ids:
+        reaction_rows = list(
+            db.execute(
+                select(ChatMessage, User.username)
+                .join(User, User.id == ChatMessage.user_id)
+                .where(
+                    ChatMessage.group_id == group_id,
+                    ChatMessage.event_type == "reaction",
+                    ChatMessage.target_message_id.in_(message_ids),
+                )
+                .order_by(ChatMessage.created_at, ChatMessage.id)
+            ).all()
+        )
+
+    combined = [*recent_rows, *reaction_rows]
+    return [
+        {
+            "type": message.event_type,
+            "user_id": str(message.user_id),
+            "username": username,
+            "message_id": str(message.id),
+            "target_message_id": message.target_message_id,
+            "reply_to_id": message.reply_to_id,
+            "content": message.content,
+            "media_url": message.media_url,
+            "sent_at": message.created_at.isoformat(),
+        }
+        for message, username in combined
+    ]
 
 
 @router.delete("/groups/{group_id}/messages")
@@ -126,6 +205,7 @@ async def delete_chat_history(group_id: UUID, authorization: str | None = Header
     from app.websocket_manager import manager
     await manager.broadcast(str(group_id), {"type": "history_cleared"})
     return {"status": "cleared"}
+
 
 def hash_password(password: str) -> str:
     salt = secrets.token_bytes(16)
@@ -156,18 +236,28 @@ def check_member_password(member_id: str, password: str, user: User | None) -> b
 
 
 @router.post("/auth/verify")
-def verify_member(payload: dict, db: Session = Depends(get_db)) -> dict:
-    member_id = str(payload.get("member_id", "")); password = str(payload.get("password", ""))
+def verify_member(payload: LoginRequest, request: Request, db: Session = Depends(get_db)) -> dict:
+    member_id = payload.member_id.strip()
+    password = payload.password
+    client_ip = request.client.host if request.client else "unknown"
+    rate_key = f"login:{client_ip}:{member_id}"
+    _check_auth_rate_limit(rate_key)
+
     if member_id not in ROSTER:
+        _record_auth_failure(rate_key)
         raise HTTPException(status_code=401, detail="Avatar or password is incorrect")
     name, role, avatar = ROSTER[member_id]
     user_id = uuid5(NAMESPACE_URL, f"UNFILTERED_HOOMANS_MAIN:{member_id}")
     user = db.get(User, user_id) or db.scalar(select(User).where(User.username == name))
     if not check_member_password(member_id, password, user):
+        _record_auth_failure(rate_key)
         raise HTTPException(status_code=401, detail="Avatar or password is incorrect")
+
+    _clear_auth_failures(rate_key)
     group = db.get(Group, PRIVATE_GROUP_ID)
     if group is None:
-        group = Group(id=PRIVATE_GROUP_ID, name="The unfiltered hoomans"); db.add(group)
+        group = Group(id=PRIVATE_GROUP_ID, name="The unfiltered hoomans")
+        db.add(group)
     if user is None:
         user = User(id=user_id, username=name)
         db.add(user)
@@ -176,16 +266,27 @@ def verify_member(payload: dict, db: Session = Depends(get_db)) -> dict:
     if db.scalar(select(GroupMember).where(GroupMember.user_id == user_id, GroupMember.group_id == PRIVATE_GROUP_ID)) is None:
         db.add(GroupMember(user_id=user_id, group_id=PRIVATE_GROUP_ID))
     db.commit()
-    return {"user_id": str(user_id), "username": name, "group_id": str(PRIVATE_GROUP_ID), "group_name": group.name,
-            "access_token": issue_auth_token(user_id, member_id), "member": {"id": member_id, "name": name, "role": role, "avatar": avatar}}
+    return {
+        "user_id": str(user_id),
+        "username": name,
+        "group_id": str(PRIVATE_GROUP_ID),
+        "group_name": group.name,
+        "access_token": issue_auth_token(user_id, member_id),
+        "member": {"id": member_id, "name": name, "role": role, "avatar": avatar},
+    }
 
 
 @router.post("/auth/change-password")
-def change_member_password(payload: dict, db: Session = Depends(get_db)) -> dict[str, str]:
-    member_id = str(payload.get("member_id", "")).strip()
-    current_password = str(payload.get("current_password", ""))
-    new_password = str(payload.get("new_password", ""))
+def change_member_password(payload: ChangePasswordRequest, request: Request, db: Session = Depends(get_db)) -> dict[str, str]:
+    member_id = payload.member_id.strip()
+    current_password = payload.current_password
+    new_password = payload.new_password
+    client_ip = request.client.host if request.client else "unknown"
+    rate_key = f"pwchange:{client_ip}:{member_id}"
+    _check_auth_rate_limit(rate_key)
+
     if member_id not in ROSTER:
+        _record_auth_failure(rate_key)
         raise HTTPException(status_code=404, detail="Member not found")
     if len(new_password.strip()) < 4:
         raise HTTPException(status_code=422, detail="New password must be at least 4 characters")
@@ -193,7 +294,10 @@ def change_member_password(payload: dict, db: Session = Depends(get_db)) -> dict
     user_id = uuid5(NAMESPACE_URL, f"UNFILTERED_HOOMANS_MAIN:{member_id}")
     user = db.get(User, user_id) or db.scalar(select(User).where(User.username == name))
     if not check_member_password(member_id, current_password, user):
+        _record_auth_failure(rate_key)
         raise HTTPException(status_code=401, detail="Original password is incorrect")
+
+    _clear_auth_failures(rate_key)
     if user is None:
         user = User(id=user_id, username=name)
         db.add(user)
@@ -208,6 +312,7 @@ def create_or_join_session(
     db: Session = Depends(get_db),
 ) -> SessionResponse:
     raise HTTPException(status_code=410, detail="Room creation and joining were replaced by private avatar login")
+
 
 @router.get("/groups/{group_id}/scores")
 def get_group_scores(group_id: UUID, authorization: str | None = Header(default=None), db: Session = Depends(get_db)) -> list[dict]:

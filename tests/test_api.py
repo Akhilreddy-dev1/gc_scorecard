@@ -1,5 +1,5 @@
 import os
-from uuid import UUID, uuid4
+from uuid import uuid4
 
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
@@ -92,72 +92,21 @@ def test_root_endpoint_supports_service_probes():
     assert head_response.status_code == 200
 
 
-def test_websocket_event_updates_and_broadcasts_score():
+def test_ice_servers_requires_authentication():
     previous_secret = os.environ.get("AUTH_SECRET")
     os.environ["AUTH_SECRET"] = "test-secret"
     get_settings.cache_clear()
     try:
-        app, session_factory = build_test_app()
-        user_id = uuid4()
-        with session_factory() as db:
-            db.add(User(id=user_id, username="Akhil"))
-            db.add(Group(id=PRIVATE_GROUP_ID, name="The unfiltered hoomans"))
-            db.commit()
-        token = issue_auth_token(user_id, "akhil")
-
+        app, _ = build_test_app()
+        token = issue_auth_token(uuid4(), "akhil")
         with TestClient(app) as client:
-            with client.websocket_connect(f"/ws/groups/{PRIVATE_GROUP_ID}?token={token}") as websocket:
-                websocket.send_json(
-                    {
-                        "type": "text",
-                        "user_id": str(user_id),
-                        "content": "Hello team",
-                    }
-                )
-                payload = websocket.receive_json()
-                websocket.send_json(
-                    {
-                        "type": "reaction",
-                        "user_id": str(user_id),
-                        "content": "❤️",
-                        "message_id": payload["message_id"],
-                    }
-                )
-                reaction_payload = websocket.receive_json()
-                # Changing reaction updates it in place (no duplicate or extra points)
-                websocket.send_json(
-                    {
-                        "type": "reaction",
-                        "user_id": str(user_id),
-                        "content": "🔥",
-                        "message_id": payload["message_id"],
-                    }
-                )
-                updated_reaction = websocket.receive_json()
-                # Sending a quoted reply preserves reply_to_id
-                websocket.send_json(
-                    {
-                        "type": "text",
-                        "user_id": str(user_id),
-                        "content": "Replying!",
-                        "reply_to_id": payload["message_id"],
-                    }
-                )
-                reply_payload = websocket.receive_json()
-                # WebRTC call signaling emits call_event in chat + call_state
-                websocket.send_json(
-                    {
-                        "type": "call_join",
-                        "user_id": str(user_id),
-                        "content": "video",
-                    }
-                )
-                call_event = websocket.receive_json()
-                call_state = websocket.receive_json()
-            history_response = client.get(
-                f"/api/groups/{PRIVATE_GROUP_ID}/messages",
-                headers={"Authorization": f"Bearer {token}"},
-            )
+            unauth = client.get("/api/rtc/ice-servers")
+            assert unauth.status_code == 401
+
+            authed = client.get("/api/rtc/ice-servers", headers={"Authorization": f"Bearer {token}"})
+            assert authed.status_code == 200
+            assert isinstance(authed.json(), list)
+            assert len(authed.json()) >= 1
     finally:
         if previous_secret is None:
             os.environ.pop("AUTH_SECRET", None)
@@ -165,36 +114,121 @@ def test_websocket_event_updates_and_broadcasts_score():
             os.environ["AUTH_SECRET"] = previous_secret
         get_settings.cache_clear()
 
-    assert payload["type"] == "text"
-    assert payload["points_awarded"] == 3
-    assert payload["total_points"] == 3
-    assert payload["username"] == "Akhil"
-    assert payload["live_scores"] == [
-        {"user_id": str(user_id), "username": "Akhil", "points": 3}
-    ]
-    assert reaction_payload["type"] == "reaction"
-    assert reaction_payload["target_message_id"] == payload["message_id"]
-    assert reaction_payload["points_awarded"] == 1
-    assert reaction_payload["total_points"] == 4
-    assert updated_reaction["type"] == "reaction"
-    assert updated_reaction["content"] == "🔥"
-    assert updated_reaction["updated"] is True
-    assert reply_payload["reply_to_id"] == payload["message_id"]
-    assert call_event["type"] == "call_event"
-    assert call_event["content"] == "Akhil started a video call"
-    assert call_state["type"] == "call_state"
-    assert len(call_state["participants"]) == 1
-    assert call_state["participants"][0]["mode"] == "video"
-    assert history_response.status_code == 200
-    history = history_response.json()
-    assert len(history) == 4
-    reaction_entry = next(item for item in history if item["type"] == "reaction")
-    assert reaction_entry["target_message_id"] == payload["message_id"]
-    assert reaction_entry["content"] == "🔥"
-    reply_entry = next(item for item in history if item["content"] == "Replying!")
-    assert reply_entry["reply_to_id"] == payload["message_id"]
-    call_entry = next(item for item in history if item["type"] == "call_event")
-    assert call_entry["content"] == "Akhil started a video call"
+
+def test_websocket_reactions_replies_unicast_signals_and_call_disconnect():
+    previous_secret = os.environ.get("AUTH_SECRET")
+    os.environ["AUTH_SECRET"] = "test-secret"
+    get_settings.cache_clear()
+    try:
+        app, session_factory = build_test_app()
+        akhil_id = uuid4()
+        varun_id = uuid4()
+        bystander_id = uuid4()
+        with session_factory() as db:
+            db.add(User(id=akhil_id, username="Akhil"))
+            db.add(User(id=varun_id, username="Varun"))
+            db.add(User(id=bystander_id, username="Binduja"))
+            db.add(Group(id=PRIVATE_GROUP_ID, name="The unfiltered hoomans"))
+            db.commit()
+        akhil_token = issue_auth_token(akhil_id, "akhil")
+        varun_token = issue_auth_token(varun_id, "varun")
+        bystander_token = issue_auth_token(bystander_id, "binduja")
+
+        with TestClient(app) as client:
+            with client.websocket_connect(f"/ws/groups/{PRIVATE_GROUP_ID}?token={bystander_token}") as ws_bystander:
+                with client.websocket_connect(f"/ws/groups/{PRIVATE_GROUP_ID}?token={varun_token}") as ws_varun:
+                    with client.websocket_connect(f"/ws/groups/{PRIVATE_GROUP_ID}?token={akhil_token}") as ws_akhil:
+                        # 1. Text message (+3 pts)
+                        ws_akhil.send_json({"type": "text", "user_id": str(akhil_id), "content": "Hello team"})
+                        payload = ws_akhil.receive_json()
+                        ws_varun.receive_json()
+                        ws_bystander.receive_json()
+
+                        # 2. First reaction (+1 -> 4 pts)
+                        ws_akhil.send_json({
+                            "type": "reaction",
+                            "user_id": str(akhil_id),
+                            "content": "❤️",
+                            "message_id": payload["message_id"],
+                        })
+                        reaction_payload = ws_akhil.receive_json()
+                        ws_varun.receive_json()
+                        ws_bystander.receive_json()
+                        assert reaction_payload["total_points"] == 4
+
+                        # 3. Change reaction (stays 4 pts)
+                        ws_akhil.send_json({
+                            "type": "reaction",
+                            "user_id": str(akhil_id),
+                            "content": "🔥",
+                            "message_id": payload["message_id"],
+                        })
+                        updated_reaction = ws_akhil.receive_json()
+                        ws_varun.receive_json()
+                        ws_bystander.receive_json()
+                        assert updated_reaction["updated"] is True
+
+                        # 4. Toggle SAME reaction off -> deducts 1 pt back to 3 pts (prevents point farming!)
+                        ws_akhil.send_json({
+                            "type": "reaction",
+                            "user_id": str(akhil_id),
+                            "content": "🔥",
+                            "message_id": payload["message_id"],
+                        })
+                        removed_reaction = ws_akhil.receive_json()
+                        ws_varun.receive_json()
+                        ws_bystander.receive_json()
+                        assert removed_reaction["type"] == "reaction_removed"
+                        assert removed_reaction["total_points"] == 3
+
+                        # 5. Quoted reply (+3 -> 6 pts)
+                        ws_akhil.send_json({
+                            "type": "text",
+                            "user_id": str(akhil_id),
+                            "content": "Replying!",
+                            "reply_to_id": payload["message_id"],
+                        })
+                        reply_payload = ws_akhil.receive_json()
+                        ws_varun.receive_json()
+                        ws_bystander.receive_json()
+                        assert reply_payload["reply_to_id"] == payload["message_id"]
+                        assert reply_payload["total_points"] == 6
+
+                        # 6. Unicast WebRTC offer goes ONLY to Varun, NOT to bystander
+                        ws_akhil.send_json({
+                            "type": "call_offer",
+                            "user_id": str(akhil_id),
+                            "to_user_id": str(varun_id),
+                            "signal": {"type": "offer", "sdp": "v=0"},
+                        })
+                        varun_offer = ws_varun.receive_json()
+                        assert varun_offer["type"] == "call_offer"
+
+                        # 7. Join call, then disconnect Akhil's socket WITHOUT sending call_leave -> auto "Call ended"!
+                        ws_akhil.send_json({"type": "call_join", "user_id": str(akhil_id), "content": "video"})
+                        assert ws_bystander.receive_json()["type"] == "call_event"
+                        assert ws_bystander.receive_json()["type"] == "call_state"
+
+                    # Akhil disconnected -> bystander receives automatic "Call ended" + empty call_state!
+                    disconnect_event = ws_bystander.receive_json()
+                    disconnect_state = ws_bystander.receive_json()
+                    assert disconnect_event["type"] == "call_event"
+                    assert disconnect_event["content"] == "Call ended"
+                    assert disconnect_state["participants"] == []
+
+            history_response = client.get(
+                f"/api/groups/{PRIVATE_GROUP_ID}/messages?limit=10",
+                headers={"Authorization": f"Bearer {akhil_token}"},
+            )
+            assert history_response.status_code == 200
+            history = history_response.json()
+            assert any(item["content"] == "Call ended" for item in history)
+    finally:
+        if previous_secret is None:
+            os.environ.pop("AUTH_SECRET", None)
+        else:
+            os.environ["AUTH_SECRET"] = previous_secret
+        get_settings.cache_clear()
 
 
 def test_change_password_requires_original_and_updates_login():
