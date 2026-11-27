@@ -261,3 +261,110 @@ def test_change_password_requires_original_and_updates_login():
         else:
             os.environ["AUTH_SECRET"] = previous_secret
         get_settings.cache_clear()
+
+
+def test_media_upload_and_unsend_message_revokes_points_and_deletes_asset():
+    previous_secret = os.environ.get("AUTH_SECRET")
+    os.environ["AUTH_SECRET"] = "test-secret"
+    get_settings.cache_clear()
+    try:
+        app, session_factory = build_test_app()
+        akhil_id = uuid4()
+        varun_id = uuid4()
+        binduja_id = uuid4()
+        with session_factory() as db:
+            db.add(User(id=akhil_id, username="Akhil"))
+            db.add(User(id=varun_id, username="Varun"))
+            db.add(User(id=binduja_id, username="Binduja"))
+            db.add(Group(id=PRIVATE_GROUP_ID, name="The unfiltered hoomans"))
+            db.commit()
+        akhil_token = issue_auth_token(akhil_id, "akhil")
+        varun_token = issue_auth_token(varun_id, "varun")
+        binduja_token = issue_auth_token(binduja_id, "binduja")
+
+        with TestClient(app) as client:
+            # 1. Reject unsupported media type
+            bad_type = client.post(
+                f"/api/groups/{PRIVATE_GROUP_ID}/media",
+                content=b"not-an-image",
+                headers={
+                    "Authorization": f"Bearer {varun_token}",
+                    "Content-Type": "text/plain",
+                    "X-File-Name": "notes.txt",
+                },
+            )
+            assert bad_type.status_code == 422
+
+            # 2. Upload image binary
+            img_bytes = b"\x89PNG\r\n\x1a\nfake-png-payload"
+            upload = client.post(
+                f"/api/groups/{PRIVATE_GROUP_ID}/media",
+                content=img_bytes,
+                headers={
+                    "Authorization": f"Bearer {varun_token}",
+                    "Content-Type": "image/png",
+                    "X-File-Name": "sunset.png",
+                },
+            )
+            assert upload.status_code == 200
+            upload_data = upload.json()
+            assert upload_data["media_url"].startswith("/api/media/")
+            assert "kind=image" in upload_data["media_url"]
+
+            # 3. Serve uploaded media
+            served = client.get(upload_data["media_url"])
+            assert served.status_code == 200
+            assert served.content == img_bytes
+            assert served.headers["content-type"].startswith("image/png")
+
+            # 4. Send media message over WebSocket (+4 pts) and unsend it
+            with client.websocket_connect(f"/ws/groups/{PRIVATE_GROUP_ID}?token={varun_token}") as ws_varun:
+                ws_varun.send_json({
+                    "type": "media",
+                    "user_id": str(varun_id),
+                    "content": "sunset.png",
+                    "media_url": upload_data["media_url"],
+                })
+                media_msg = ws_varun.receive_json()
+                assert media_msg["total_points"] == 4
+                msg_id = media_msg["message_id"]
+
+                # Another non-owner member cannot unsend Varun's message
+                forbidden = client.delete(
+                    f"/api/groups/{PRIVATE_GROUP_ID}/messages/{msg_id}",
+                    headers={"Authorization": f"Bearer {binduja_token}"},
+                )
+                assert forbidden.status_code == 403
+
+                # Sender unsends their own message -> 200, points revoked, asset deleted, WS broadcast sent
+                deleted = client.delete(
+                    f"/api/groups/{PRIVATE_GROUP_ID}/messages/{msg_id}",
+                    headers={"Authorization": f"Bearer {varun_token}"},
+                )
+                assert deleted.status_code == 200
+                ws_event = ws_varun.receive_json()
+                assert ws_event["type"] == "message_deleted"
+                assert ws_event["message_id"] == msg_id
+                assert ws_event["total_points"] == 0
+
+                # Media asset is removed
+                gone = client.get(upload_data["media_url"])
+                assert gone.status_code == 404
+
+                # Owner (akhil) can unsend another member's text message
+                ws_varun.send_json({"type": "text", "user_id": str(varun_id), "content": "Oops"})
+                text_msg = ws_varun.receive_json()
+                owner_del = client.delete(
+                    f"/api/groups/{PRIVATE_GROUP_ID}/messages/{text_msg['message_id']}",
+                    headers={"Authorization": f"Bearer {akhil_token}"},
+                )
+                assert owner_del.status_code == 200
+                owner_ws_event = ws_varun.receive_json()
+                assert owner_ws_event["type"] == "message_deleted"
+                assert owner_ws_event["total_points"] == 0
+    finally:
+        if previous_secret is None:
+            os.environ.pop("AUTH_SECRET", None)
+        else:
+            os.environ["AUTH_SECRET"] = previous_secret
+        get_settings.cache_clear()

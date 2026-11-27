@@ -703,3 +703,19 @@ main[data-theme="turquoise"] .chat-love-backdrop { background: radial-gradient(e
   padding: 0;
   border-radius: 50%;
 }
+
+.react-trigger.unsend-trigger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.react-trigger.unsend-trigger:hover {
+  color: #f87171;
+  border-color: rgba(248, 113, 113, 0.45);
+  background: rgba(248, 113, 113, 0.14);
+}
+.uploading-pill {
+  margin: .35rem 0 0;
+  font-size: .82rem;
+  color: var(--accent);
+}

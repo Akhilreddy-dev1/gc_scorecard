@@ -37,6 +37,8 @@ type ChatRoomProps = {
   isOwner: boolean;
   onTyping: (typing: boolean) => void;
   onClearHistory: () => Promise<boolean>;
+  onUnsend: (messageId: string) => Promise<boolean>;
+  onUploadMedia: (file: File) => Promise<{ media_url: string; filename: string } | { error: string }>;
   callParticipants: CallParticipant[];
   sendSignal: (payload: Record<string, unknown>) => boolean;
   setCallSignalListener: (listener: ((event: CallSignalEvent) => void) | null) => void;
@@ -85,6 +87,8 @@ export function ChatRoom({
   isOwner,
   onTyping,
   onClearHistory,
+  onUnsend,
+  onUploadMedia,
   callParticipants,
   sendSignal,
   setCallSignalListener,
@@ -93,6 +97,7 @@ export function ChatRoom({
 }: ChatRoomProps) {
   const [text, setText] = useState("");
   const [uploadError, setUploadError] = useState("");
+  const [uploading, setUploading] = useState(false);
   const [historyError, setHistoryError] = useState("");
   const [openPickerFor, setOpenPickerFor] = useState<string | null>(null);
   const [showMoreEmojis, setShowMoreEmojis] = useState(false);
@@ -218,32 +223,55 @@ export function ChatRoom({
     }
   };
 
-  const uploadMedia = (file?: File) => {
+  const handleUnsend = async (messageId?: string) => {
+    if (!messageId) return;
+    if (!window.confirm("Unsend this message for everyone?")) return;
+    setUploadError("");
+    const ok = await onUnsend(messageId);
+    if (!ok) {
+      setUploadError("Could not unsend message. Please try again.");
+      return;
+    }
+    if (replyTo?.message_id === messageId) setReplyTo(null);
+    if (openPickerFor === messageId) {
+      setOpenPickerFor(null);
+      setShowMoreEmojis(false);
+    }
+  };
+
+  const uploadMedia = async (file?: File) => {
     if (!file) return;
     setUploadError("");
     if (!file.type.startsWith("image/") && !file.type.startsWith("video/")) {
       setUploadError("Choose an image or video file.");
+      if (fileInputRef.current) fileInputRef.current.value = "";
       return;
     }
-    if (file.size > 2 * 1024 * 1024) {
-      setUploadError("Files must be 2 MB or smaller.");
+    if (file.size > 20 * 1024 * 1024) {
+      setUploadError("Files must be 20 MB or smaller.");
+      if (fileInputRef.current) fileInputRef.current.value = "";
       return;
     }
 
-    const reader = new FileReader();
-    reader.onload = () => {
+    setUploading(true);
+    try {
+      const result = await onUploadMedia(file);
+      if ("error" in result) {
+        setUploadError(result.error);
+        return;
+      }
       const sent = onSend({
         type: "media",
-        content: file.name,
-        media_url: String(reader.result),
+        content: result.filename,
+        media_url: result.media_url,
         reply_to_id: replyTo?.message_id,
       });
       if (sent) setReplyTo(null);
       else setUploadError("Chat is reconnecting. Try uploading again in a moment.");
-    };
-    reader.onerror = () => setUploadError("The file could not be read.");
-    reader.readAsDataURL(file);
-    if (fileInputRef.current) fileInputRef.current.value = "";
+    } finally {
+      setUploading(false);
+      if (fileInputRef.current) fileInputRef.current.value = "";
+    }
   };
 
   return (
@@ -444,6 +472,7 @@ export function ChatRoom({
                   message={message}
                   index={index}
                   isOwn={isOwn}
+                  canUnsend={isOwn || isOwner}
                   isFirstInCluster={isFirstInCluster}
                   isLastInCluster={isLastInCluster}
                   isHighlighted={Boolean(msgId && highlightedId === msgId)}
@@ -466,6 +495,7 @@ export function ChatRoom({
                   onToggleMoreEmojis={() => setShowMoreEmojis((open) => !open)}
                   onSendReaction={(emoji) => sendReaction(msgId, emoji)}
                   onSelectReply={() => selectReply(message)}
+                  onUnsend={() => { void handleUnsend(msgId); }}
                   onJumpToMessage={jumpToMessage}
                   onOpenImage={(src, alt) => setLightbox({ src, alt })}
                   onTouchStart={(event) => {
@@ -559,14 +589,15 @@ export function ChatRoom({
           className="sr-only"
           type="file"
           accept="image/*,video/*"
-          onChange={(event) => uploadMedia(event.target.files?.[0])}
+          onChange={(event) => { void uploadMedia(event.target.files?.[0]); }}
         />
-        <button className="media-button" type="button" disabled={connectionState !== "open"} onClick={() => fileInputRef.current?.click()} aria-label="Add photo or video" title="Add photo or video">
+        <button className="media-button" type="button" disabled={connectionState !== "open" || uploading} onClick={() => fileInputRef.current?.click()} aria-label={uploading ? "Uploading media" : "Add photo or video"} title={uploading ? "Uploading…" : "Add photo or video"}>
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg>
         </button>
       </form>
+      {uploading && <p className="uploading-pill" role="status">Uploading media…</p>}
       {uploadError && <p className="error-message" role="alert">{uploadError}</p>}
-      <p className="muted media-note">Images and videos up to 2 MB are shared with the room.</p>
+      <p className="muted media-note">Images and videos up to 20 MB are shared with the room.</p>
 
       {lightbox && (
         <MediaLightbox

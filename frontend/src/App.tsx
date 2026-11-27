@@ -349,6 +349,8 @@ export default function App() {
           isOwner={session.member.role === "owner"}
           onTyping={chat.sendTyping}
           onClearHistory={chat.clearHistory}
+          onUnsend={chat.unsendMessage}
+          onUploadMedia={chat.uploadMediaFile}
           callParticipants={chat.callParticipants}
           sendSignal={chat.sendSignal}
           setCallSignalListener={chat.setCallSignalListener}

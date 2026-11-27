@@ -1,3 +1,4 @@
+import { apiBaseUrl } from "../config/api";
 import { members } from "../config/membersConfig";
 import type { ChatBroadcast } from "../hooks/useChatWebSocket";
 
@@ -12,9 +13,22 @@ export const MORE_REACTIONS = [
 
 const memberByName = new Map(members.map((m) => [m.name.toLowerCase(), m]));
 
+function resolveMediaUrl(url?: string): string | undefined {
+  if (!url) return undefined;
+  return url.startsWith("/api/") ? `${apiBaseUrl}${url}` : url;
+}
+
+function mediaKind(url?: string): "image" | "video" | null {
+  if (!url) return null;
+  if (url.startsWith("data:image/") || url.includes("kind=image")) return "image";
+  if (url.startsWith("data:video/") || url.includes("kind=video")) return "video";
+  return null;
+}
+
 export function previewText(message: ChatBroadcast): string {
-  if (message.media_url?.startsWith("data:image/")) return "📷 Photo";
-  if (message.media_url?.startsWith("data:video/")) return "🎥 Video";
+  const kind = mediaKind(message.media_url);
+  if (kind === "image") return "📷 Photo";
+  if (kind === "video") return "🎥 Video";
   const text = message.content ?? message.type;
   return text.length > 72 ? `${text.slice(0, 72)}…` : text;
 }
@@ -25,6 +39,7 @@ type MessageBubbleProps = {
   message: ChatBroadcast;
   index: number;
   isOwn: boolean;
+  canUnsend: boolean;
   isFirstInCluster: boolean;
   isLastInCluster: boolean;
   isHighlighted: boolean;
@@ -38,6 +53,7 @@ type MessageBubbleProps = {
   onToggleMoreEmojis: () => void;
   onSendReaction: (emoji: string) => void;
   onSelectReply: () => void;
+  onUnsend: () => void;
   onJumpToMessage: (messageId: string) => void;
   onOpenImage: (src: string, alt: string) => void;
   onTouchStart: (event: React.TouchEvent) => void;
@@ -49,6 +65,7 @@ export function MessageBubble({
   message,
   index,
   isOwn,
+  canUnsend,
   isFirstInCluster,
   isLastInCluster,
   isHighlighted,
@@ -62,6 +79,7 @@ export function MessageBubble({
   onToggleMoreEmojis,
   onSendReaction,
   onSelectReply,
+  onUnsend,
   onJumpToMessage,
   onOpenImage,
   onTouchStart,
@@ -74,6 +92,8 @@ export function MessageBubble({
   const formattedTime = message.sent_at
     ? new Date(message.sent_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
     : "";
+  const resolvedMediaUrl = resolveMediaUrl(message.media_url);
+  const kind = mediaKind(message.media_url);
 
   const clusterClass = `${isFirstInCluster ? " cluster-first" : ""}${isLastInCluster ? " cluster-last" : ""}`;
 
@@ -130,20 +150,20 @@ export function MessageBubble({
             </button>
           )}
 
-          {message.media_url?.startsWith("data:image/") ? (
+          {resolvedMediaUrl && kind === "image" ? (
             <button
               type="button"
               className="media-preview-btn"
               aria-label="View shared photo full screen"
               onClick={(event) => {
                 event.stopPropagation();
-                onOpenImage(message.media_url!, message.content ?? "Shared image");
+                onOpenImage(resolvedMediaUrl, message.content ?? "Shared image");
               }}
             >
-              <img className="shared-media" src={message.media_url} alt={message.content ?? "Shared image"} />
+              <img className="shared-media" src={resolvedMediaUrl} alt={message.content ?? "Shared image"} />
             </button>
-          ) : message.media_url?.startsWith("data:video/") ? (
-            <video className="shared-media" src={message.media_url} controls aria-label={message.content ?? "Shared video"} />
+          ) : resolvedMediaUrl && kind === "video" ? (
+            <video className="shared-media" src={resolvedMediaUrl} controls aria-label={message.content ?? "Shared video"} />
           ) : (
             <p>{message.content ?? message.media_url ?? message.type}</p>
           )}
@@ -177,6 +197,26 @@ export function MessageBubble({
             >
               ☺
             </button>
+            {canUnsend && (
+              <button
+                className="react-trigger unsend-trigger"
+                type="button"
+                aria-label="Unsend message"
+                title="Unsend"
+                onClick={(event) => {
+                  event.stopPropagation();
+                  onUnsend();
+                }}
+              >
+                <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <polyline points="3 6 5 6 21 6" />
+                  <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" />
+                  <path d="M10 11v6" />
+                  <path d="M14 11v6" />
+                  <path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2" />
+                </svg>
+              </button>
+            )}
           </div>
         )}
 

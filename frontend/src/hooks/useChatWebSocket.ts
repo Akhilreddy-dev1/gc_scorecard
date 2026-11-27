@@ -144,7 +144,7 @@ export function useChatWebSocket(groupId: string, userId: string, token = "") {
       socket.onmessage = (message) => {
         try {
           const event = JSON.parse(message.data) as Omit<ChatBroadcast, "type"> & Omit<CallSignalEvent, "type"> & {
-            type: ChatEventType | "history_cleared" | "reaction_removed" | CallSignalEvent["type"];
+            type: ChatEventType | "history_cleared" | "reaction_removed" | "message_deleted" | CallSignalEvent["type"];
             error?: string;
           };
           if (event.error) { setServerError(event.error); return; }
@@ -152,6 +152,13 @@ export function useChatWebSocket(groupId: string, userId: string, token = "") {
           if (event.type === "history_cleared") {
             setMessages([]);
             setHasOlderMessages(false);
+            return;
+          }
+          if (event.type === "message_deleted" && event.message_id) {
+            setMessages((current) => current.filter(
+              (item) => item.message_id !== event.message_id && item.target_message_id !== event.message_id,
+            ));
+            if (event.live_scores) setScores(event.live_scores);
             return;
           }
           if (event.type === "call_state") {
@@ -288,6 +295,41 @@ export function useChatWebSocket(groupId: string, userId: string, token = "") {
     return true;
   }, [groupId, token]);
 
+  const unsendMessage = useCallback(async (messageId: string) => {
+    if (!groupId || !messageId) return false;
+    const response = await fetch(`${apiBaseUrl}/api/groups/${groupId}/messages/${messageId}`, {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${token}` },
+    }).catch(() => null);
+    if (!response?.ok) return false;
+    setMessages((current) => current.filter(
+      (item) => item.message_id !== messageId && item.target_message_id !== messageId,
+    ));
+    return true;
+  }, [groupId, token]);
+
+  const uploadMediaFile = useCallback(async (file: File): Promise<{ media_url: string; filename: string } | { error: string }> => {
+    if (!groupId) return { error: "Not connected to a group." };
+    try {
+      const response = await fetch(`${apiBaseUrl}/api/groups/${groupId}/media`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": file.type || "application/octet-stream",
+          "X-File-Name": encodeURIComponent(file.name),
+        },
+        body: file,
+      });
+      const body = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        return { error: typeof body.detail === "string" ? body.detail : `Upload failed (${response.status}).` };
+      }
+      return { media_url: String(body.media_url), filename: String(body.filename ?? file.name) };
+    } catch {
+      return { error: "Could not upload media. Check your connection and try again." };
+    }
+  }, [groupId, token]);
+
   const requestNotifications = useCallback(async () => {
     if (typeof Notification === "undefined") {
       setNotificationPermission("unsupported");
@@ -311,6 +353,8 @@ export function useChatWebSocket(groupId: string, userId: string, token = "") {
     sendTyping,
     typingNames,
     clearHistory,
+    unsendMessage,
+    uploadMediaFile,
     callParticipants,
     sendSignal,
     setCallSignalListener,

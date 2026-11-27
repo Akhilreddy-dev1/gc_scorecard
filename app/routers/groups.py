@@ -10,14 +10,15 @@ from datetime import datetime, timezone
 from uuid import UUID, uuid5, NAMESPACE_URL
 from itsdangerous import URLSafeTimedSerializer, BadSignature
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
 from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
 from app.database import get_db
-from app.models import ChatMessage, Group, GroupMember, User, UserScore
+from app.models import ChatMessage, Group, GroupMember, MediaAsset, User, UserScore
 from app.schemas import ChangePasswordRequest, LoginRequest, SessionRequest, SessionResponse
 from app.config import get_settings
+from app.websocket_events import revoke_event
 
 router = APIRouter(prefix="/api", tags=["groups"])
 PRIVATE_GROUP_ID = uuid5(NAMESPACE_URL, "UNFILTERED_HOOMANS_MAIN")
@@ -195,12 +196,121 @@ def get_chat_history(
     ]
 
 
+MAX_MEDIA_UPLOAD_BYTES = 20 * 1024 * 1024  # 20 MB
+
+
+@router.post("/groups/{group_id}/media")
+async def upload_group_media(
+    group_id: UUID,
+    request: Request,
+    authorization: str | None = Header(default=None),
+    content_type: str | None = Header(default=None),
+    x_file_name: str | None = Header(default=None),
+    db: Session = Depends(get_db),
+) -> dict[str, str]:
+    require_group_session(group_id, authorization)
+    mime = (content_type or "").split(";")[0].strip().lower()
+    if not (mime.startswith("image/") or mime.startswith("video/")):
+        raise HTTPException(status_code=422, detail="Only image and video uploads are supported")
+    data = await request.body()
+    if not data:
+        raise HTTPException(status_code=422, detail="Uploaded file is empty")
+    if len(data) > MAX_MEDIA_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="Files must be 20 MB or smaller")
+
+    from urllib.parse import unquote
+    safe_name = unquote(x_file_name or "media")[:200]
+    asset = MediaAsset(
+        group_id=group_id,
+        content_type=mime,
+        filename=safe_name,
+        data=data,
+    )
+    db.add(asset)
+    db.commit()
+    db.refresh(asset)
+    kind = "video" if mime.startswith("video/") else "image"
+    return {
+        "media_id": str(asset.id),
+        "media_url": f"/api/media/{asset.id}?kind={kind}",
+        "content_type": mime,
+        "filename": safe_name,
+    }
+
+
+@router.get("/media/{media_id}")
+def get_media_asset(media_id: UUID, db: Session = Depends(get_db)) -> Response:
+    asset = db.get(MediaAsset, media_id)
+    if asset is None:
+        raise HTTPException(status_code=404, detail="Media not found")
+    return Response(
+        content=asset.data,
+        media_type=asset.content_type,
+        headers={"Cache-Control": "public, max-age=31536000, immutable"},
+    )
+
+
+@router.delete("/groups/{group_id}/messages/{message_id}")
+async def unsend_message(
+    group_id: UUID,
+    message_id: UUID,
+    authorization: str | None = Header(default=None),
+    db: Session = Depends(get_db),
+) -> dict:
+    auth = require_group_session(group_id, authorization)
+    msg = db.get(ChatMessage, message_id)
+    if msg is None or msg.group_id != group_id:
+        raise HTTPException(status_code=404, detail="Message not found")
+    if msg.event_type == "call_event":
+        raise HTTPException(status_code=403, detail="Call system events cannot be unsent")
+    if str(msg.user_id) != auth.get("user_id") and auth.get("member_id") != "akhil":
+        raise HTTPException(status_code=403, detail="You can only unsend your own messages")
+
+    # Clean up stored MediaAsset if this message referenced /api/media/<uuid>
+    if msg.media_url and msg.media_url.startswith("/api/media/"):
+        raw_id = msg.media_url.removeprefix("/api/media/").split("?", 1)[0]
+        try:
+            asset = db.get(MediaAsset, UUID(raw_id))
+            if asset is not None:
+                db.delete(asset)
+        except ValueError:
+            pass
+
+    # Delete attached reactions and the message itself, then revoke its points
+    db.execute(
+        delete(ChatMessage).where(
+            ChatMessage.group_id == group_id,
+            ChatMessage.event_type == "reaction",
+            ChatMessage.target_message_id == str(msg.id),
+        )
+    )
+    msg_user_id = msg.user_id
+    msg_event_type = msg.event_type
+    db.delete(msg)
+    db.flush()
+    total_points, live_scores = revoke_event(db, group_id, msg_user_id, msg_event_type)
+
+    from app.websocket_manager import manager
+    await manager.broadcast(
+        str(group_id),
+        {
+            "type": "message_deleted",
+            "message_id": str(message_id),
+            "user_id": str(msg_user_id),
+            "total_points": total_points,
+            "live_scores": live_scores,
+        },
+    )
+    return {"status": "deleted", "message_id": str(message_id)}
+
+
 @router.delete("/groups/{group_id}/messages")
 async def delete_chat_history(group_id: UUID, authorization: str | None = Header(default=None), db: Session = Depends(get_db)) -> dict[str, str]:
     auth = require_group_session(group_id, authorization)
     if auth.get("member_id") != "akhil":
         raise HTTPException(status_code=403, detail="Only the owner can delete chat history")
     db.execute(delete(ChatMessage).where(ChatMessage.group_id == group_id))
+    db.execute(delete(MediaAsset).where(MediaAsset.group_id == group_id))
     db.commit()
     from app.websocket_manager import manager
     await manager.broadcast(str(group_id), {"type": "history_cleared"})
