@@ -694,3 +694,12 @@ main[data-theme="turquoise"] .chat-love-backdrop { background: radial-gradient(e
 @media (max-width: 768px) {
   .scorecard-drawer { border-radius: 0 !important; width: 100vw; }
 }
+
+.call-pill-btn.icon-only {
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  min-height: 36px;
+  padding: 0;
+  border-radius: 50%;
+}
