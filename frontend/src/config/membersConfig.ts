@@ -12,4 +12,5 @@ export const members: GroupMember[] = [
   { id: "vaagdevi", name: "Vaagdevi", role: "member", avatar: "/avatars/vaagdevi.jpg" },
   { id: "avinash", name: "Avinash", role: "member", avatar: "/avatars/avinash.jpg" },
   { id: "dheeraj", name: "Dheeraj", role: "member", avatar: "/avatars/dheeraj.jpg" },
+  { id: "benny", name: "Benny Hinn", role: "member", avatar: "/avatars/benny.jpg" },
 ];

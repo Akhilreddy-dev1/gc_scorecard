@@ -29,6 +29,7 @@ ROSTER = {
     "swejith": ("Swejith", "member", "/avatars/swejith.jpg"), "hasini": ("Hasini", "member", "/avatars/hasini.jpg"),
     "harini": ("Harini", "member", "/avatars/harini.jpg"), "vaagdevi": ("Vaagdevi", "member", "/avatars/vaagdevi.jpg"),
     "avinash": ("Avinash", "member", "/avatars/avinash.jpg"), "dheeraj": ("Dheeraj", "member", "/avatars/dheeraj.jpg"),
+    "benny": ("Benny Hinn", "member", "/avatars/benny.jpg"),
 }
 PASSWORDS = {
     "akhil": "Akhil@123",
@@ -43,6 +44,7 @@ PASSWORDS = {
     "vaagdevi": "Vaagdevi123",
     "avinash": "Avinash123",
     "dheeraj": "Dheeraj218",
+    "benny": "Benny123",
 }
 
 RATE_LIMIT_WINDOW_SECONDS = 15 * 60
